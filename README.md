@@ -28,7 +28,7 @@ Measured on the same machine and datasets under matched settings (`8 threads`, `
 
 | Engine | top-1 | top-3 | NDCG@3 | Train time |
 |---|---|---|---|---|
-| **`tl-boost`** (`8 threads, 64 bins`) | **97.0%** | **99.4%** | 0.9759 | **1.7 s** |
+| **`tl-boost`** (`8 threads, 64 bins`) | **97.1%** | 99.3% | 0.9759 | **1.8 s** |
 | `LightGBM` (`8 threads, 64 bins`) | 96.7% | 99.4% | 0.9762 | 1.79 s |
 | `XGBoost` (`8 threads, 64 bins`) | 96.7% | 99.4% | 0.9760 | 3.55 s |
 | `CatBoost (YetiRank)` (default bins) | 96.7% | 99.5% | 0.9775 | 17.3 s |
@@ -39,7 +39,7 @@ Measured on the same machine and datasets under matched settings (`8 threads`, `
 |---|---|---|---|
 | `LightGBM` (`8 threads, 64 bins`) | 96.6% | 0.0871 | **0.23 s** |
 | `XGBoost` (`8 threads, 64 bins`) | 96.2% | 0.0923 | **0.31 s** |
-| **`tl-boost` (default)** | 96.33% | 0.0925 | **0.5 s** |
+| **`tl-boost` (default)** | **96.63%** | 0.0921 | **0.5 s** |
 | **`tl-boost` (GOSS 0.2/0.1)** | **96.78%** | 0.0882 | 0.7 s |
 | `CatBoost` (default bins) | 96.5% | 0.0968 | 0.8 s |
 | `forust-ml 0.4.8` (pure Rust) | 96.53% | — | 1.80 s |

@@ -986,6 +986,8 @@ fn train_inner(
 
     let mut rows: Vec<u32> = Vec::with_capacity(n);
     let mut spare: Vec<u32> = Vec::with_capacity(n);
+    let mut gq: Vec<i32> = vec![0; n];
+    let mut hq: Vec<i32> = vec![0; n];
     let hscratch = HistScratch::new(threads(), bins.total);
     let mut probs_buf = if objective == Objective::Multiclass { vec![0.0f32; n * n_classes] } else { Vec::new() };
     let mut class_pred = if objective == Objective::Multiclass { vec![0.0f32; n] } else { Vec::new() };
@@ -1042,10 +1044,11 @@ fn train_inner(
                 } else {
                     rows.extend(0..n as u32);
                 }
+                let (inv_g, inv_h) = quantize_grads(&g, &h, &mut gq, &mut hq);
                 let tree = if params.symmetric {
-                    grow_symmetric(&pool, &hscratch, &cols, &g, &h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut class_pred)
+                    grow_symmetric(&pool, &hscratch, &cols, &gq, &hq, inv_g, inv_h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut class_pred)
                 } else {
-                    grow(&pool, &hscratch, &cols, &g, &h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut class_pred)
+                    grow(&pool, &hscratch, &cols, &gq, &hq, inv_g, inv_h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut class_pred)
                 };
                 if params.subsample < 1.0 {
                     for i in (0..n).filter(|&i| !in_sample[i]) {
@@ -1135,10 +1138,11 @@ fn train_inner(
             } else {
                 rows.extend(0..n as u32);
             }
+            let (inv_g, inv_h) = quantize_grads(&g, &h, &mut gq, &mut hq);
             let tree = if params.symmetric {
-                grow_symmetric(&pool, &hscratch, &cols, &g, &h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut pred)
+                grow_symmetric(&pool, &hscratch, &cols, &gq, &hq, inv_g, inv_h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut pred)
             } else {
-                grow(&pool, &hscratch, &cols, &g, &h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut pred)
+                grow(&pool, &hscratch, &cols, &gq, &hq, inv_g, inv_h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut pred)
             };
             // строки вне подвыборки — обычным проходом по дереву (для больших данных — параллельно)
             if use_goss || params.subsample < 1.0 {
@@ -1223,7 +1227,25 @@ impl Bins {
     }
 }
 
-type Hist = Vec<(f64, f64)>;
+type Hist = Vec<(i32, i32)>;
+
+/// Квантует `g` и `h` в `i32` с гарантией отсутствия переполнения при сумме до `n` элементов.
+fn quantize_grads(g: &[f32], h: &[f32], gq: &mut [i32], hq: &mut [i32]) -> (f64, f64) {
+    let n = g.len().max(1) as f64;
+    let mut max_g = 0.0f32;
+    let mut max_h = 0.0f32;
+    for (&gv, &hv) in g.iter().zip(h.iter()) {
+        max_g = max_g.max(gv.abs());
+        max_h = max_h.max(hv.abs());
+    }
+    let scale_g = ((1.5e9 / n) / (max_g.max(1e-12) as f64)) as f32;
+    let scale_h = ((1.5e9 / n) / (max_h.max(1e-12) as f64)) as f32;
+    for ((&gv, &hv), (qg, qh)) in g.iter().zip(h.iter()).zip(gq.iter_mut().zip(hq.iter_mut())) {
+        *qg = (gv * scale_g) as i32;
+        *qh = (hv * scale_h) as i32;
+    }
+    (1.0 / scale_g as f64, 1.0 / scale_h as f64)
+}
 
 /// Скретч-арена гистограмм для всех потоков (создаётся один раз на `train`).
 struct HistScratch {
@@ -1238,12 +1260,12 @@ impl HistScratch {
     }
 }
 
-/// Гистограмма (Σg, Σh) по корзинам всех признаков по строкам `rows` (строка x_bin лежит подряд).
-fn histogram_into(x_bin: &[u8], d: usize, bins: &Bins, g: &[f32], h: &[f32], rows: &[u32], hist: &mut [(f64, f64)]) {
+/// Гистограмма (Σg, Σh) в fixed-point `i32` (8 байт/корзина -> 2x меньше кэша и AVX2-редукция).
+fn histogram_into(x_bin: &[u8], d: usize, bins: &Bins, g: &[i32], h: &[i32], rows: &[u32], hist: &mut [(i32, i32)]) {
     let offsets = &bins.offset;
     for &i in rows {
         let i = i as usize;
-        let (gi, hi) = (g[i] as f64, h[i] as f64);
+        let (gi, hi) = (g[i], h[i]);
         let row_bins = &x_bin[i * d..(i + 1) * d];
         for (&off, &b) in offsets.iter().zip(row_bins.iter()) {
             let c = &mut hist[off + b as usize];
@@ -1253,17 +1275,16 @@ fn histogram_into(x_bin: &[u8], d: usize, bins: &Bins, g: &[f32], h: &[f32], row
     }
 }
 
-fn histogram(x_bin: &[u8], d: usize, bins: &Bins, g: &[f32], h: &[f32], rows: &[u32]) -> Hist {
-    let mut hist = vec![(0f64, 0f64); bins.total];
+fn histogram(x_bin: &[u8], d: usize, bins: &Bins, g: &[i32], h: &[i32], rows: &[u32]) -> Hist {
+    let mut hist = vec![(0i32, 0i32); bins.total];
     histogram_into(x_bin, d, bins, g, h, rows, &mut hist);
     hist
 }
 
 /// Гистограммы нескольких узлов сразу:
-/// - когда узлов много (`jobs.len() >= 4`), распределяем целые узлы между потоками (node-parallel:
-///   ноль дубликатов гистограмм и ноль редукции);
+/// - когда узлов много (`jobs.len() >= 4`), распределяем целые узлы между потоками (node-parallel);
 /// - когда узлов мало, режем строки на куски (row-parallel) с переиспользованием скретч-арены.
-fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, g: &[f32], h: &[f32], jobs: &[&[u32]]) -> Vec<Hist> {
+fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, g: &[i32], h: &[i32], jobs: &[&[u32]]) -> Vec<Hist> {
     let total: usize = jobs.iter().map(|j| j.len()).sum();
     let max_job = jobs.iter().map(|j| j.len()).max().unwrap_or(0);
     if jobs.len() >= 4 && total >= 2048 && max_job < 8192 {
@@ -1301,10 +1322,10 @@ fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, g: &[f32], 
             let Some(&(job, rows)) = tasks.get(k) else { break };
             if !init {
                 while local.len() < jobs.len() {
-                    local.push(vec![(0.0, 0.0); scratch.bins_total]);
+                    local.push(vec![(0, 0); scratch.bins_total]);
                 }
                 for hbuf in local.iter_mut().take(jobs.len()) {
-                    hbuf.fill((0.0, 0.0));
+                    hbuf.fill((0, 0));
                 }
                 used_flags[wid].store(true, std::sync::atomic::Ordering::Relaxed);
                 init = true;
@@ -1312,7 +1333,7 @@ fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, g: &[f32], 
             histogram_into(c.x_bin, c.d, c.bins, g, h, rows, &mut local[job]);
         }
     });
-    let mut out: Vec<Hist> = (0..jobs.len()).map(|_| vec![(0.0, 0.0); c.bins.total]).collect();
+    let mut out: Vec<Hist> = (0..jobs.len()).map(|_| vec![(0, 0); c.bins.total]).collect();
     for (wid, flag) in used_flags.iter().enumerate() {
         if !flag.load(std::sync::atomic::Ordering::Relaxed) {
             continue;
@@ -1583,8 +1604,10 @@ fn grow(
     pool: &ThreadPool,
     hscratch: &HistScratch,
     c: &Columns,
-    g: &[f32],
-    h: &[f32],
+    g: &[i32],
+    h: &[i32],
+    inv_g: f64,
+    inv_h: f64,
     p: &Params,
     rows: &mut [u32],
     spare: &mut Vec<u32>,
@@ -1605,8 +1628,8 @@ fn grow(
         // (левый, правый, a, m, b, гистограмма родителя, меньший ли левый)
         let mut split = Vec::new();
         for (node, a, b, hist) in frontier {
-            let (gt, ht) = totals(bins, &hist);
-            let Some((f, bin, cat_mask, default_left, gain)) = best_split(c, &hist, gt, ht, p, features) else {
+            let (gt, ht) = totals(bins, &hist, inv_g, inv_h);
+            let Some((f, bin, cat_mask, default_left, gain)) = best_split(c, &hist, gt, ht, inv_g, inv_h, p, features) else {
                 let v = leaf(gt, ht);
                 nodes[node] = Node::Leaf(v);
                 add(pred, &rows[a..b], v);
@@ -1623,12 +1646,12 @@ fn grow(
                 let it = &items[item_idx];
                 let brow = &hist[bins.offset[col_idx]..bins.offset[col_idx] + bins.n_bins[col_idx]];
                 let nz_cnt = it.nb_orig - 2;
-                let (mut nz_g, mut nz_h) = (0.0f64, 0.0f64);
+                let (mut nz_g, mut nz_h) = (0i64, 0i64);
                 for &(bg, bh) in &brow[it.b_off..it.b_off + nz_cnt] {
-                    nz_g += bg;
-                    nz_h += bh;
+                    nz_g += bg as i64;
+                    nz_h += bh as i64;
                 }
-                let (zg, zh) = (gt - nz_g, ht - nz_h);
+                let (zg, zh) = (gt - nz_g as f64 * inv_g, ht - nz_h as f64 * inv_h);
                 let (mut s0, mut s1) = (0.0f64, 0.0f64);
                 for ob in 0..=bin {
                     if ob == it.zero_bin {
@@ -1636,31 +1659,31 @@ fn grow(
                         s1 += zh;
                     } else {
                         let mapped = it.b_off + if ob > it.zero_bin { ob - 1 } else { ob };
-                        s0 += brow[mapped].0;
-                        s1 += brow[mapped].1;
+                        s0 += brow[mapped].0 as f64 * inv_g;
+                        s1 += brow[mapped].1 as f64 * inv_h;
                     }
                 }
                 (s0, s1)
             } else {
                 let col_idx = c.efb.map_or(f, |e| e.feat_to_col[f].0);
                 let row = &hist[bins.offset[col_idx]..bins.offset[col_idx] + bins.n_bins[col_idx]];
-                let (mut s0, mut s1) = if cat_mask != 0 {
-                    let (mut c0, mut c1) = (0.0f64, 0.0f64);
+                let (mut c0, mut c1) = if cat_mask != 0 {
+                    let (mut s0, mut s1) = (0i64, 0i64);
                     for (cb, &(cg, ch)) in row.iter().enumerate().take(nan_bin) {
                         if ((cat_mask >> (cb as u32)) & 1) != 0 {
-                            c0 += cg;
-                            c1 += ch;
+                            s0 += cg as i64;
+                            s1 += ch as i64;
                         }
                     }
-                    (c0, c1)
+                    (s0, s1)
                 } else {
-                    row[..=bin].iter().fold((0.0f64, 0.0f64), |(a, b), c| (a + c.0, b + c.1))
+                    row[..=bin].iter().fold((0i64, 0i64), |(a, b), c| (a + c.0 as i64, b + c.1 as i64))
                 };
                 if default_left {
-                    s0 += row[nan_bin].0;
-                    s1 += row[nan_bin].1;
+                    c0 += row[nan_bin].0 as i64;
+                    c1 += row[nan_bin].1 as i64;
                 }
-                (s0, s1)
+                (c0 as f64 * inv_g, c1 as f64 * inv_h)
             };
             let (li, ri) = (nodes.len(), nodes.len() + 1);
             let (vl, vr) = (leaf(gl, hl), leaf(gt - gl, ht - hl));
@@ -1691,7 +1714,7 @@ fn grow(
     }
     // глубина 0: один лист без разбиений
     for (node, a, b, hist) in frontier {
-        let (gt, ht) = totals(bins, &hist);
+        let (gt, ht) = totals(bins, &hist, inv_g, inv_h);
         let v = leaf(gt, ht);
         nodes[node] = Node::Leaf(v);
         add(pred, &rows[a..b], v);
@@ -1705,8 +1728,10 @@ fn grow_symmetric(
     pool: &ThreadPool,
     hscratch: &HistScratch,
     c: &Columns,
-    g: &[f32],
-    h: &[f32],
+    g: &[i32],
+    h: &[i32],
+    inv_g: f64,
+    inv_h: f64,
     p: &Params,
     rows: &mut [u32],
     spare: &mut Vec<u32>,
@@ -1722,7 +1747,7 @@ fn grow_symmetric(
     let mut levels: Vec<SymSplit> = Vec::with_capacity(p.depth);
 
     for _ in 0..p.depth {
-        let Some((f, bin, default_left, gain)) = best_symmetric_split(c, &frontier, p, features) else {
+        let Some((f, bin, default_left, gain)) = best_symmetric_split(c, &frontier, inv_g, inv_h, p, features) else {
             break;
         };
         gain_by_feature[f] += gain;
@@ -1730,20 +1755,7 @@ fn grow_symmetric(
         let nan_bin = c.orig_n_bins[f] - 1;
         let mut split = Vec::with_capacity(frontier.len());
         for (a, b, hist) in frontier {
-            let (mut m, mut k) = (a, 0);
-            for t in a..b {
-                let i = rows[t];
-                let cb = col[i as usize] as usize;
-                let go_left = if cb == nan_bin { default_left } else { cb <= bin };
-                if go_left {
-                    rows[m] = i;
-                    m += 1;
-                } else {
-                    spare[k] = i;
-                    k += 1;
-                }
-            }
-            rows[m..b].copy_from_slice(&spare[..k]);
+            let m = a + partition_node(pool, &mut rows[a..b], spare, col, nan_bin, bin, 0, default_left);
             split.push((a, m, b, hist, m - a <= b - m));
         }
         levels.push(SymSplit { feature: f, threshold: c.edges[f][bin], cat_mask: 0, default_left });
@@ -1764,7 +1776,7 @@ fn grow_symmetric(
 
     let mut leaves = Vec::with_capacity(frontier.len());
     for (a, b, hist) in frontier {
-        let (gt, ht) = totals(bins, &hist);
+        let (gt, ht) = totals(bins, &hist, inv_g, inv_h);
         let v = leaf(gt, ht);
         leaves.push(v);
         for &i in &rows[a..b] {
@@ -1777,6 +1789,8 @@ fn grow_symmetric(
 fn best_symmetric_split(
     c: &Columns,
     frontier: &[(usize, usize, Hist)],
+    inv_g: f64,
+    inv_h: f64,
     p: &Params,
     features: &[bool],
 ) -> Option<(usize, usize, bool, f64)> {
@@ -1786,7 +1800,7 @@ fn best_symmetric_split(
     let node_totals: Vec<(f64, f64, f64)> = frontier
         .iter()
         .map(|(_, _, h)| {
-            let (gt, ht) = totals(bins, h);
+            let (gt, ht) = totals(bins, h, inv_g, inv_h);
             let gs = soft_thresh(gt, alpha);
             (gt, ht, gs * gs / (ht + lambda))
         })
@@ -1799,7 +1813,7 @@ fn best_symmetric_split(
         }
         let col_idx = c.efb.map_or(f, |e| e.feat_to_col[f].0);
         let off = bins.offset[col_idx];
-        let mut gl_state = vec![(0.0f64, 0.0f64); frontier.len()];
+        let mut gl_state = vec![(0i64, 0i64); frontier.len()];
         for bin in 0..nb - 2 {
             let mut gain_left = 0.0f64;
             let mut gain_right = 0.0f64;
@@ -1807,11 +1821,11 @@ fn best_symmetric_split(
             let mut any_right = false;
             for (u_idx, (_, _, hist)) in frontier.iter().enumerate() {
                 let row = &hist[off..off + nb];
-                gl_state[u_idx].0 += row[bin].0;
-                gl_state[u_idx].1 += row[bin].1;
+                gl_state[u_idx].0 += row[bin].0 as i64;
+                gl_state[u_idx].1 += row[bin].1 as i64;
                 let (gt, ht, parent) = node_totals[u_idx];
-                let (nan_g, nan_h) = row[nb - 1];
-                let (gl0, hl0) = (gl_state[u_idx].0 + nan_g, gl_state[u_idx].1 + nan_h);
+                let (nan_g, nan_h) = (row[nb - 1].0 as f64 * inv_g, row[nb - 1].1 as f64 * inv_h);
+                let (gl0, hl0) = (gl_state[u_idx].0 as f64 * inv_g + nan_g, gl_state[u_idx].1 as f64 * inv_h + nan_h);
                 let (gr0, hr0) = (gt - gl0, ht - hl0);
                 if hl0 >= min_h && hr0 >= min_h {
                     let g = soft_thresh(gl0, alpha).powi(2) / (hl0 + lambda)
@@ -1823,7 +1837,7 @@ fn best_symmetric_split(
                         any_left = true;
                     }
                 }
-                let (gl1, hl1) = gl_state[u_idx];
+                let (gl1, hl1) = (gl_state[u_idx].0 as f64 * inv_g, gl_state[u_idx].1 as f64 * inv_h);
                 let (gr1, hr1) = (gt - gl1, ht - hl1);
                 if hl1 >= min_h && hr1 >= min_h {
                     let g = soft_thresh(gl1, alpha).powi(2) / (hl1 + lambda)
@@ -1848,8 +1862,9 @@ fn best_symmetric_split(
 }
 
 /// Σg и Σh узла — по корзинам первого признака (каждая строка лежит ровно в одной).
-fn totals(bins: &Bins, hist: &[(f64, f64)]) -> (f64, f64) {
-    hist[..bins.n_bins[0]].iter().fold((0.0f64, 0.0f64), |(a, b), c| (a + c.0, b + c.1))
+fn totals(bins: &Bins, hist: &[(i32, i32)], inv_g: f64, inv_h: f64) -> (f64, f64) {
+    let (sg, sh) = hist[..bins.n_bins[0]].iter().fold((0i64, 0i64), |(a, b), c| (a + c.0 as i64, b + c.1 as i64));
+    (sg as f64 * inv_g, sh as f64 * inv_h)
 }
 
 #[inline]
@@ -1866,11 +1881,14 @@ fn soft_thresh(g: f64, alpha: f64) -> f64 {
 }
 
 /// Лучшее разбиение узла по его гистограмме: (признак, корзина, cat_mask, default_left, выигрыш).
+#[allow(clippy::too_many_arguments)]
 fn best_split(
     c: &Columns,
-    hist: &[(f64, f64)],
+    hist: &[(i32, i32)],
     gt: f64,
     ht: f64,
+    inv_g: f64,
+    inv_h: f64,
     p: &Params,
     features: &[bool],
 ) -> Option<(usize, usize, u128, bool, f64)> {
@@ -1892,19 +1910,19 @@ fn best_split(
             let it = &items[item_idx];
             let brow = &hist[bins.offset[col_idx]..bins.offset[col_idx] + bins.n_bins[col_idx]];
             let nz_cnt = it.nb_orig - 2;
-            let (mut nz_g, mut nz_h) = (0.0f64, 0.0f64);
+            let (mut nz_g, mut nz_h) = (0i64, 0i64);
             for &(bg, bh) in &brow[it.b_off..it.b_off + nz_cnt] {
-                nz_g += bg;
-                nz_h += bh;
+                nz_g += bg as i64;
+                nz_h += bh as i64;
             }
-            let (zg, zh) = (gt - nz_g, ht - nz_h);
+            let (zg, zh) = (gt - nz_g as f64 * inv_g, ht - nz_h as f64 * inv_h);
             let (mut gl, mut hl) = (0f64, 0f64);
             for ob in 0..nb - 2 {
                 let (bg, bh) = if ob == it.zero_bin {
                     (zg, zh)
                 } else {
                     let mapped = it.b_off + if ob > it.zero_bin { ob - 1 } else { ob };
-                    brow[mapped]
+                    (brow[mapped].0 as f64 * inv_g, brow[mapped].1 as f64 * inv_h)
                 };
                 gl += bg;
                 hl += bh;
@@ -1922,13 +1940,15 @@ fn best_split(
         }
         let col_idx = c.efb.map_or(f, |e| e.feat_to_col[f].0);
         let row = &hist[bins.offset[col_idx]..bins.offset[col_idx] + bins.n_bins[col_idx]];
-        let (nan_g, nan_h) = row[nb - 1];
+        let (nan_g, nan_h) = (row[nb - 1].0 as f64 * inv_g, row[nb - 1].1 as f64 * inv_h);
         let dirs: &[bool] = if nan_h > 0.0 { &[true, false] } else { &[true] };
 
         if c.cat_counts[f] > 0 {
             cat_order.clear();
-            for (cb, &(bg, bh)) in row.iter().enumerate().take(nb - 1) {
+            for (cb, &(bg_i, bh_i)) in row.iter().enumerate().take(nb - 1) {
+                let bh = bh_i as f64 * inv_h;
                 if bh > 0.0 {
+                    let bg = bg_i as f64 * inv_g;
                     cat_order.push((cb, bg, bh, bg / (bh + lambda)));
                 }
             }
@@ -1955,10 +1975,11 @@ fn best_split(
                 }
             }
         } else {
-            let (mut gl_base, mut hl_base) = (0f64, 0f64);
+            let (mut gl_i, mut hl_i) = (0i64, 0i64);
             for (bin, &(bg, bh)) in row.iter().enumerate().take(nb - 2) {
-                gl_base += bg;
-                hl_base += bh;
+                gl_i += bg as i64;
+                hl_i += bh as i64;
+                let (gl_base, hl_base) = (gl_i as f64 * inv_g, hl_i as f64 * inv_h);
                 for &def_left in dirs {
                     let (gl, hl) = if def_left { (gl_base + nan_g, hl_base + nan_h) } else { (gl_base, hl_base) };
                     let (gr, hr) = (gt - gl, ht - hl);
