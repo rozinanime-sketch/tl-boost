@@ -2235,22 +2235,137 @@ fn histogram_into(x_bin: &[u8], d: usize, bins: &Bins, gh: &[(f32, f32)], rows: 
     }
 }
 
-/// Построение гистограммы по одному столбцу `x_col` (в L1 + 2 аккумулятора против store-to-load конфликтов).
+#[inline]
+fn sub_hist(dst: &mut [(f32, f32)], src: &[(f32, f32)]) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: `dst` и `src` имеют одинаковую длину, указатели валидны для чтения/записи `f32`.
+        unsafe { sub_hist_avx2(dst, src) };
+        return;
+    }
+    for (pa, sb) in dst.iter_mut().zip(src) {
+        pa.0 -= sb.0;
+        pa.1 -= sb.1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sub_hist_avx2(dst: &mut [(f32, f32)], src: &[(f32, f32)]) {
+    use std::arch::x86_64::*;
+    let len = dst.len().min(src.len()) * 2;
+    let dp = dst.as_mut_ptr() as *mut f32;
+    let sp = src.as_ptr() as *const f32;
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let a = _mm256_loadu_ps(dp.add(i));
+        let b = _mm256_loadu_ps(sp.add(i));
+        _mm256_storeu_ps(dp.add(i), _mm256_sub_ps(a, b));
+        i += 8;
+    }
+    while i < len {
+        *dp.add(i) -= *sp.add(i);
+        i += 1;
+    }
+}
+
+#[inline]
+fn add_hist(dst: &mut [(f32, f32)], src: &[(f32, f32)]) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: `dst` и `src` имеют одинаковую длину, указатели валидны для чтения/записи `f32`.
+        unsafe { add_hist_avx2(dst, src) };
+        return;
+    }
+    for (o, v) in dst.iter_mut().zip(src) {
+        o.0 += v.0;
+        o.1 += v.1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_hist_avx2(dst: &mut [(f32, f32)], src: &[(f32, f32)]) {
+    use std::arch::x86_64::*;
+    let len = dst.len().min(src.len()) * 2;
+    let dp = dst.as_mut_ptr() as *mut f32;
+    let sp = src.as_ptr() as *const f32;
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let a = _mm256_loadu_ps(dp.add(i));
+        let b = _mm256_loadu_ps(sp.add(i));
+        _mm256_storeu_ps(dp.add(i), _mm256_add_ps(a, b));
+        i += 8;
+    }
+    while i < len {
+        *dp.add(i) += *sp.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn reduce4_hist64_avx2(
+    h0: &[(f32, f32); 64],
+    h1: &[(f32, f32); 64],
+    h2: &[(f32, f32); 64],
+    h3: &[(f32, f32); 64],
+    out: &mut [(f32, f32)],
+) {
+    use std::arch::x86_64::*;
+    let p0 = h0.as_ptr() as *const f32;
+    let p1 = h1.as_ptr() as *const f32;
+    let p2 = h2.as_ptr() as *const f32;
+    let p3 = h3.as_ptr() as *const f32;
+    let dp = out.as_mut_ptr() as *mut f32;
+    let len = out.len() * 2;
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let s01 = _mm256_add_ps(_mm256_loadu_ps(p0.add(i)), _mm256_loadu_ps(p1.add(i)));
+        let s23 = _mm256_add_ps(_mm256_loadu_ps(p2.add(i)), _mm256_loadu_ps(p3.add(i)));
+        _mm256_storeu_ps(dp.add(i), _mm256_add_ps(s01, s23));
+        i += 8;
+    }
+    while i < len {
+        *dp.add(i) = *p0.add(i) + *p1.add(i) + *p2.add(i) + *p3.add(i);
+        i += 1;
+    }
+}
+
+/// Построение гистограммы по одному столбцу `x_col` (в L1 + 4 аккумулятора против store-to-load конфликтов).
 fn histogram_col_into(col: &[u8], gh: &[(f32, f32)], rows: &[u32], out: &mut [(f32, f32)]) {
     let nb = out.len();
     if nb <= 64 {
         let mut h0 = [(0.0f32, 0.0f32); 64];
         let mut h1 = [(0.0f32, 0.0f32); 64];
-        let (chunks, rem) = rows.as_chunks::<2>();
-        for &[r0, r1] in chunks {
-            let (i0, i1) = (r0 as usize, r1 as usize);
-            let (b0, b1) = ((col[i0] as usize) & 63, (col[i1] as usize) & 63);
-            let (g0, h0v) = gh[i0];
-            let (g1, h1v) = gh[i1];
-            h0[b0].0 += g0;
-            h0[b0].1 += h0v;
-            h1[b1].0 += g1;
-            h1[b1].1 += h1v;
+        let mut h2 = [(0.0f32, 0.0f32); 64];
+        let mut h3 = [(0.0f32, 0.0f32); 64];
+        let (chunks, rem) = rows.as_chunks::<4>();
+        for &[r0, r1, r2, r3] in chunks {
+            let (i0, i1, i2, i3) = (r0 as usize, r1 as usize, r2 as usize, r3 as usize);
+            // SAFETY: индексы `rows` и корзины `& 63` в пределах `gh`, `col` и 64-элементных массивов.
+            unsafe {
+                let b0 = (*col.get_unchecked(i0) as usize) & 63;
+                let b1 = (*col.get_unchecked(i1) as usize) & 63;
+                let b2 = (*col.get_unchecked(i2) as usize) & 63;
+                let b3 = (*col.get_unchecked(i3) as usize) & 63;
+                let (g0, h0v) = *gh.get_unchecked(i0);
+                let (g1, h1v) = *gh.get_unchecked(i1);
+                let (g2, h2v) = *gh.get_unchecked(i2);
+                let (g3, h3v) = *gh.get_unchecked(i3);
+                let c0 = h0.get_unchecked_mut(b0);
+                c0.0 += g0;
+                c0.1 += h0v;
+                let c1 = h1.get_unchecked_mut(b1);
+                c1.0 += g1;
+                c1.1 += h1v;
+                let c2 = h2.get_unchecked_mut(b2);
+                c2.0 += g2;
+                c2.1 += h2v;
+                let c3 = h3.get_unchecked_mut(b3);
+                c3.0 += g3;
+                c3.1 += h3v;
+            }
         }
         for &i in rem {
             let i = i as usize;
@@ -2259,8 +2374,14 @@ fn histogram_col_into(col: &[u8], gh: &[(f32, f32)], rows: &[u32], out: &mut [(f
             h0[b].0 += gi;
             h0[b].1 += hi;
         }
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: `h0..h3` имеют размер 64, `out.len() <= 64`.
+            unsafe { reduce4_hist64_avx2(&h0, &h1, &h2, &h3, out) };
+            return;
+        }
         for b in 0..nb {
-            out[b] = (h0[b].0 + h1[b].0, h0[b].1 + h1[b].1);
+            out[b] = (h0[b].0 + h1[b].0 + h2[b].0 + h3[b].0, h0[b].1 + h1[b].1 + h2[b].1 + h3[b].1);
         }
         return;
     }
@@ -2380,10 +2501,7 @@ fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, gh: &[(f32,
     for slot in scratch.per_thread.iter().take(used) {
         let local = slot.lock().unwrap();
         for (dst, src) in out.iter_mut().zip(local.iter().take(jobs.len())) {
-            for (o, v) in dst.iter_mut().zip(src.iter()) {
-                o.0 += v.0;
-                o.1 += v.1;
-            }
+            add_hist(dst, src);
         }
     }
     out
@@ -3113,10 +3231,7 @@ fn grow_single_pool(
                 for slot in hscratch.per_thread.iter().take(used) {
                     let local = slot.lock().unwrap();
                     for (dst, src) in out.iter_mut().zip(local.iter().take(jobs_ab.len())) {
-                        for (o, v) in dst.iter_mut().zip(src.iter()) {
-                            o.0 += v.0;
-                            o.1 += v.1;
-                        }
+                        add_hist(dst, src);
                     }
                 }
             }
@@ -3271,10 +3386,7 @@ fn grow_single_pool(
             let small = dispatch_hist(&small_ab);
             frontier = Vec::new();
             for ((li, ri, a, m, b, mut hist, left), hs) in split.into_iter().zip(small) {
-                for (pa, sb) in hist.iter_mut().zip(&hs) {
-                    pa.0 -= sb.0;
-                    pa.1 -= sb.1;
-                }
+                sub_hist(&mut hist, &hs);
                 let (hl_, hr_) = if left { (hs, hist) } else { (hist, hs) };
                 frontier.push((li, a, m, hl_));
                 frontier.push((ri, m, b, hr_));
@@ -3373,10 +3485,7 @@ fn grow(
         let small = histograms(pool, hscratch, c, gh, &small);
         frontier = Vec::new();
         for ((li, ri, a, m, b, mut hist, left), hs) in split.into_iter().zip(small) {
-            for (pa, sb) in hist.iter_mut().zip(&hs) {
-                pa.0 -= sb.0;
-                pa.1 -= sb.1;
-            }
+            sub_hist(&mut hist, &hs);
             let (hl_, hr_) = if left { (hs, hist) } else { (hist, hs) };
             frontier.push((li, a, m, hl_));
             frontier.push((ri, m, b, hr_));
@@ -3497,10 +3606,7 @@ fn grow_leafwise(
         let left_smaller = m - cand.a <= cand.b - m;
         let small_rows = if left_smaller { &rows[cand.a..m] } else { &rows[m..cand.b] };
         let small_hist = histograms(pool, hscratch, c, gh, &[small_rows]).pop().expect("one job");
-        for (pa, sb) in cand.hist.iter_mut().zip(&small_hist) {
-            pa.0 -= sb.0;
-            pa.1 -= sb.1;
-        }
+        sub_hist(&mut cand.hist, &small_hist);
         let (hl_, hr_) = if left_smaller { (small_hist, cand.hist) } else { (cand.hist, small_hist) };
         for (cnode, ca, cb, chist) in [(li, cand.a, m, hl_), (ri, m, cand.b, hr_)] {
             let (gt, ht) = totals(bins, &chist);
@@ -3763,6 +3869,65 @@ fn best_split(
     best_split_range(ctx, hist, gt, ht, parent, nseed, 0..c.orig_d)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn best_bin_avx2(
+    gl: &[f32; 64],
+    hl: &[f32; 64],
+    m: usize,
+    gt: f32,
+    ht: f32,
+    add_g: f32,
+    add_h: f32,
+    lambda: f32,
+    min_h: f32,
+) -> (usize, f32) {
+    use std::arch::x86_64::*;
+    let add_gv = _mm256_set1_ps(add_g);
+    let add_hv = _mm256_set1_ps(add_h);
+    let gtv = _mm256_set1_ps(gt);
+    let htv = _mm256_set1_ps(ht);
+    let lamv = _mm256_set1_ps(lambda);
+    let min_hv = _mm256_set1_ps(min_h);
+    let neg_inf = _mm256_set1_ps(f32::NEG_INFINITY);
+    let m_vec = _mm256_set1_ps(m as f32);
+    let base_idx = _mm256_set_ps(7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0, 0.0);
+    let mut best_score = f32::NEG_INFINITY;
+    let mut best_bin = 0usize;
+    let mut i = 0usize;
+    while i < m {
+        let gv = _mm256_add_ps(_mm256_loadu_ps(gl.as_ptr().add(i)), add_gv);
+        let hv = _mm256_add_ps(_mm256_loadu_ps(hl.as_ptr().add(i)), add_hv);
+        let gr = _mm256_sub_ps(gtv, gv);
+        let hr = _mm256_sub_ps(htv, hv);
+        let mut valid = _mm256_and_ps(
+            _mm256_cmp_ps(hv, min_hv, _CMP_GE_OQ),
+            _mm256_cmp_ps(hr, min_hv, _CMP_GE_OQ),
+        );
+        if i + 8 > m {
+            let idx_v = _mm256_add_ps(_mm256_set1_ps(i as f32), base_idx);
+            valid = _mm256_and_ps(valid, _mm256_cmp_ps(idx_v, m_vec, _CMP_LT_OQ));
+        }
+        let left_term = _mm256_div_ps(_mm256_mul_ps(gv, gv), _mm256_add_ps(hv, lamv));
+        let right_term = _mm256_div_ps(_mm256_mul_ps(gr, gr), _mm256_add_ps(hr, lamv));
+        let score = _mm256_blendv_ps(neg_inf, _mm256_add_ps(left_term, right_term), valid);
+        let mask = _mm256_movemask_ps(_mm256_cmp_ps(score, _mm256_set1_ps(best_score), _CMP_GT_OQ));
+        if mask != 0 {
+            let mut arr = [0.0f32; 8];
+            _mm256_storeu_ps(arr.as_mut_ptr(), score);
+            for (k, &s) in arr.iter().enumerate() {
+                if i + k < m && s > best_score {
+                    best_score = s;
+                    best_bin = i + k;
+                }
+            }
+        }
+        i += 8;
+    }
+    (best_bin, best_score)
+}
+
 fn best_split_range(
     ctx: &TreeCtx<'_>,
     hist: &[(f32, f32)],
@@ -3855,6 +4020,31 @@ fn best_split_range(
                 }
             }
         } else {
+            #[cfg(target_arch = "x86_64")]
+            if alpha <= 0.0 && mono == 0 && nb - 2 <= 64 && nb > 2 && is_x86_feature_detected!("avx2") {
+                let m = nb - 2;
+                let mut gl_arr = [0.0f32; 64];
+                let mut hl_arr = [0.0f32; 64];
+                let (mut gs, mut hs) = (0.0f32, 0.0f32);
+                for (bin, &(bg, bh)) in row.iter().enumerate().take(m) {
+                    gs += bg;
+                    hs += bh;
+                    gl_arr[bin] = gs;
+                    hl_arr[bin] = hs;
+                }
+                for &def_left in dirs {
+                    let (ag, ah) = if def_left { (nan_g as f32, nan_h as f32) } else { (0.0, 0.0) };
+                    // SAFETY: `is_x86_feature_detected!("avx2")` проверен выше, `m <= 64`.
+                    let (bin, score) = unsafe {
+                        best_bin_avx2(&gl_arr, &hl_arr, m, gt as f32, ht as f32, ag, ah, lambda as f32, min_h as f32)
+                    };
+                    let gain = score as f64 - parent - gamma;
+                    if gain > 1e-9 && best.is_none_or(|(_, _, _, _, b)| gain > b) {
+                        best = Some((f, bin, 0, def_left, gain));
+                    }
+                }
+                continue;
+            }
             let (mut gl_base, mut hl_base) = (0.0f64, 0.0f64);
             for (bin, &(bg, bh)) in row.iter().enumerate().take(nb - 2) {
                 gl_base += bg as f64;
