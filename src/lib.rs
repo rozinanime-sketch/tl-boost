@@ -304,44 +304,7 @@ impl Tree {
                     // SAFETY: проверен `is_x86_feature_detected!("avx2")`, длины `xc >= 8 * d` гарантированы вызывающим.
                     return unsafe { predict_8_avx2(nodes, cat_masks, xc, d) };
                 }
-                let mut idx = [0usize; 8];
-                if cat_masks.is_empty() {
-                    loop {
-                        let ns = [
-                            nodes[idx[0]], nodes[idx[1]], nodes[idx[2]], nodes[idx[3]],
-                            nodes[idx[4]], nodes[idx[5]], nodes[idx[6]], nodes[idx[7]],
-                        ];
-                        if (ns[0].left | ns[1].left | ns[2].left | ns[3].left | ns[4].left | ns[5].left | ns[6].left | ns[7].left) == 0 {
-                            return [ns[0].val(), ns[1].val(), ns[2].val(), ns[3].val(), ns[4].val(), ns[5].val(), ns[6].val(), ns[7].val()];
-                        }
-                        for k in 0..8 {
-                            let n = ns[k];
-                            if n.left != 0 {
-                                let v = r(k)[n.feature_idx()];
-                                let go_left = if v.is_nan() { n.default_left() } else { v <= n.val() };
-                                idx[k] = if go_left { n.left as usize } else { n.right as usize };
-                            }
-                        }
-                    }
-                }
-                loop {
-                    let ns = [
-                        nodes[idx[0]], nodes[idx[1]], nodes[idx[2]], nodes[idx[3]],
-                        nodes[idx[4]], nodes[idx[5]], nodes[idx[6]], nodes[idx[7]],
-                    ];
-                    if (ns[0].left | ns[1].left | ns[2].left | ns[3].left | ns[4].left | ns[5].left | ns[6].left | ns[7].left) == 0 {
-                        return [ns[0].val(), ns[1].val(), ns[2].val(), ns[3].val(), ns[4].val(), ns[5].val(), ns[6].val(), ns[7].val()];
-                    }
-                    for k in 0..8 {
-                        let n = ns[k];
-                        if n.left != 0 {
-                            let v = r(k)[n.feature_idx()];
-                            let (thr, mask) = if n.is_cat() { (0.0, cat_masks[n.cat_idx()]) } else { (n.val(), 0) };
-                            let go_left = split_go_left(v, thr, mask, n.default_left());
-                            idx[k] = if go_left { n.left as usize } else { n.right as usize };
-                        }
-                    }
-                }
+                predict_8_scalar(nodes, cat_masks, xc, d)
             }
             Tree::Symmetric { .. } => [
                 self.predict(r(0)), self.predict(r(1)), self.predict(r(2)), self.predict(r(3)),
@@ -500,6 +463,49 @@ impl Tree {
             Tree::Symmetric { levels, leaves } => walk_sym(levels, leaves, 0, 0, 1.0, &init_path, &mut ctx),
         }
         ctx.expected
+    }
+}
+
+#[inline]
+fn predict_8_scalar(nodes: &[Node], cat_masks: &[u128], xc: &[f32], d: usize) -> [f32; 8] {
+    let r = |k: usize| &xc[k * d..(k + 1) * d];
+    let mut idx = [0usize; 8];
+    if cat_masks.is_empty() {
+        loop {
+            let ns = [
+                nodes[idx[0]], nodes[idx[1]], nodes[idx[2]], nodes[idx[3]],
+                nodes[idx[4]], nodes[idx[5]], nodes[idx[6]], nodes[idx[7]],
+            ];
+            if (ns[0].left | ns[1].left | ns[2].left | ns[3].left | ns[4].left | ns[5].left | ns[6].left | ns[7].left) == 0 {
+                return [ns[0].val(), ns[1].val(), ns[2].val(), ns[3].val(), ns[4].val(), ns[5].val(), ns[6].val(), ns[7].val()];
+            }
+            for k in 0..8 {
+                let n = ns[k];
+                if n.left != 0 {
+                    let v = r(k)[n.feature_idx()];
+                    let go_left = if v.is_nan() { n.default_left() } else { v <= n.val() };
+                    idx[k] = if go_left { n.left as usize } else { n.right as usize };
+                }
+            }
+        }
+    }
+    loop {
+        let ns = [
+            nodes[idx[0]], nodes[idx[1]], nodes[idx[2]], nodes[idx[3]],
+            nodes[idx[4]], nodes[idx[5]], nodes[idx[6]], nodes[idx[7]],
+        ];
+        if (ns[0].left | ns[1].left | ns[2].left | ns[3].left | ns[4].left | ns[5].left | ns[6].left | ns[7].left) == 0 {
+            return [ns[0].val(), ns[1].val(), ns[2].val(), ns[3].val(), ns[4].val(), ns[5].val(), ns[6].val(), ns[7].val()];
+        }
+        for k in 0..8 {
+            let n = ns[k];
+            if n.left != 0 {
+                let v = r(k)[n.feature_idx()];
+                let (thr, mask) = if n.is_cat() { (0.0, cat_masks[n.cat_idx()]) } else { (n.val(), 0) };
+                let go_left = split_go_left(v, thr, mask, n.default_left());
+                idx[k] = if go_left { n.left as usize } else { n.right as usize };
+            }
+        }
     }
 }
 
@@ -683,7 +689,9 @@ impl Model {
             let t = threads();
             #[derive(Clone, Copy)]
             struct OutPtr(*mut f32);
+            // SAFETY: каждый поток пишет только в непересекающийся срез `out`.
             unsafe impl Send for OutPtr {}
+            // SAFETY: каждый поток пишет только в непересекающийся срез `out`.
             unsafe impl Sync for OutPtr {}
             let chunk = n.div_ceil(t);
             let used = n.div_ceil(chunk);
@@ -796,7 +804,9 @@ impl Model {
             let t = threads();
             #[derive(Clone, Copy)]
             struct OutPtr(*mut f32);
+            // SAFETY: каждый поток пишет только в непересекающийся срез `out`.
             unsafe impl Send for OutPtr {}
+            // SAFETY: каждый поток пишет только в непересекающийся срез `out`.
             unsafe impl Sync for OutPtr {}
             let chunk = n.div_ceil(t);
             let used = n.div_ceil(chunk);
@@ -854,7 +864,9 @@ impl Model {
             let t = threads();
             #[derive(Clone, Copy)]
             struct OutPtr(*mut f32);
+            // SAFETY: каждый поток пишет только в непересекающийся срез `out`.
             unsafe impl Send for OutPtr {}
+            // SAFETY: каждый поток пишет только в непересекающийся срез `out`.
             unsafe impl Sync for OutPtr {}
             let chunk = n.div_ceil(t);
             let used = n.div_ceil(chunk);
@@ -1958,7 +1970,9 @@ fn train_inner(
                     let chunk = n.div_ceil(t);
                     #[derive(Clone, Copy)]
                     struct SyncPair(*mut (f32, f32), *mut f32);
+                    // SAFETY: каждый поток пишет в непересекающиеся диапазоны `gh` и `class_pred`.
                     unsafe impl Send for SyncPair {}
+                    // SAFETY: каждый поток пишет в непересекающиеся диапазоны `gh` и `class_pred`.
                     unsafe impl Sync for SyncPair {}
                     let sp = SyncPair(gh.as_mut_ptr(), class_pred.as_mut_ptr());
                     let used = n.div_ceil(chunk);
@@ -1968,6 +1982,7 @@ fn train_inner(
                         let len = (n - r0).min(chunk);
                         // SAFETY: непересекающиеся диапазоны `gh[r0..r0+len]` и `class_pred[r0..r0+len]`.
                         let gh_c = unsafe { std::slice::from_raw_parts_mut(p.0.add(r0), len) };
+                        // SAFETY: `p.1` указывает на `class_pred`, диапазон `r0..r0+len` не пересекается с другими потоками.
                         let cp_c = unsafe { std::slice::from_raw_parts_mut(p.1.add(r0), len) };
                         for k in 0..len {
                             let i = r0 + k;
@@ -2487,7 +2502,9 @@ fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, gh: &[(f32,
         if tn > 1 {
             #[derive(Clone, Copy)]
             struct DisjointHist(*mut (f32, f32));
+            // SAFETY: каждый поток пишет только в непересекающиеся диапазоны гистограмм.
             unsafe impl Send for DisjointHist {}
+            // SAFETY: каждый поток пишет только в непересекающиеся диапазоны гистограмм.
             unsafe impl Sync for DisjointHist {}
 
             let mut out: Vec<Hist> = (0..jobs.len()).map(|_| scratch.take(false)).collect();
@@ -3032,10 +3049,13 @@ fn grow_single_pool(
 
     #[derive(Clone, Copy)]
     struct SyncPtr<T>(*mut T);
+    // SAFETY: доступ к указателям синхронизирован через `TreeBarrier` и непересекающиеся диапазоны.
     unsafe impl<T> Send for SyncPtr<T> {}
+    // SAFETY: доступ к указателям синхронизирован через `TreeBarrier` и непересекающиеся диапазоны.
     unsafe impl<T> Sync for SyncPtr<T> {}
 
     struct SyncCell<T>(UnsafeCell<T>);
+    // SAFETY: доступ к ячейкам разделён по фазам `TreeBarrier` (пишет только `wid == 0` или свой `wid`).
     unsafe impl<T> Sync for SyncCell<T> {}
     impl<T> SyncCell<T> {
         #[inline]
@@ -3084,13 +3104,19 @@ fn grow_single_pool(
     let run_hist = |wid: usize| {
         let rp = rows_ptr;
         let mode = shared.hist_mode.load(Ordering::Relaxed);
-        let jobs = unsafe { &*shared.hist_jobs.get() };
-        let ptrs = unsafe { &*shared.hist_ptrs.get() };
-        let rslice = unsafe { std::slice::from_raw_parts(rp.0, len) };
+        // SAFETY: между барьерами `hist_jobs` и `hist_ptrs` только читаются, а `rslice` не пересекается с записью.
+        let (jobs, ptrs, rslice) = unsafe {
+            (
+                &*shared.hist_jobs.get(),
+                &*shared.hist_ptrs.get(),
+                std::slice::from_raw_parts(rp.0, len),
+            )
+        };
         match mode {
             0 => {
                 if wid == 0 {
                     for (k, &(a, b)) in jobs.iter().enumerate() {
+                        // SAFETY: `ptrs[k]` указывает на буфер `out[k]` длины `bins_total`, пишет только `wid == 0`.
                         let dst = unsafe { std::slice::from_raw_parts_mut(ptrs[k], hscratch.bins_total) };
                         histogram_into(c.x_bin, c.d, bins, gh, &rslice[a..b], dst);
                     }
@@ -3109,6 +3135,7 @@ fn grow_single_pool(
                     let off = bins.offset[f];
                     let nb = bins.n_bins[f];
                     let col = &c.hist_x_col[f * n..(f + 1) * n];
+                    // SAFETY: каждая пара `(job_idx, f)` пишет в непересекающийся диапазон `[off..off + nb]`.
                     let dst = unsafe { std::slice::from_raw_parts_mut(ptrs[job_idx].add(off), nb) };
                     histogram_col_into(col, gh, &rslice[a..b], dst);
                 }
@@ -3116,10 +3143,12 @@ fn grow_single_pool(
             2 => loop {
                 let k = shared.hist_next.fetch_add(1, Ordering::Relaxed);
                 let Some(&(a, b)) = jobs.get(k) else { break };
+                // SAFETY: каждый индекс `k` обрабатывается ровно одним потоком, `ptrs[k]` имеет длину `bins_total`.
                 let dst = unsafe { std::slice::from_raw_parts_mut(ptrs[k], hscratch.bins_total) };
                 histogram_into(c.x_bin, c.d, bins, gh, &rslice[a..b], dst);
             },
             _ => {
+                // SAFETY: `row_tasks` подготовлен `wid == 0` до барьера и только читается.
                 let tasks = unsafe { &*shared.row_tasks.get() };
                 let used = shared.row_used.load(Ordering::Relaxed);
                 if wid < used {
@@ -3142,14 +3171,20 @@ fn grow_single_pool(
 
     let run_split = |wid: usize| {
         let mode = shared.split_mode.load(Ordering::Relaxed);
-        let meta = unsafe { &*shared.split_meta.get() };
-        let fnodes = unsafe { &*shared.split_nodes.get() };
-        let cands = unsafe { &mut *shared.split_cands.get() };
+        // SAFETY: в фазе `split` все потоки читают `split_meta`/`split_nodes` и пишут только в свой индекс `split_cands`.
+        let (meta, fnodes, cands) = unsafe {
+            (
+                &*shared.split_meta.get(),
+                &*shared.split_nodes.get(),
+                &mut *shared.split_cands.get(),
+            )
+        };
         match mode {
             0 => {
                 if wid == 0 {
                     for (k, &(gt, ht, parent)) in meta.iter().enumerate() {
                         let (nid, hp) = fnodes[k];
+                        // SAFETY: `hp` указывает на валидный `Hist` длины `bins_total` из `frontier`.
                         let h = unsafe { std::slice::from_raw_parts(hp, hscratch.bins_total) };
                         let nseed = ctx.tree_seed ^ ((nid as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
                         cands[k] = best_split_range(ctx, h, gt, ht, parent, nseed, 0..c.orig_d);
@@ -3165,6 +3200,7 @@ fn grow_single_pool(
                     if f0 < f1 {
                         let (gt, ht, parent) = meta[0];
                         let (nid, hp) = fnodes[0];
+                        // SAFETY: `hp` указывает на валидный `Hist` длины `bins_total` из `frontier`.
                         let h = unsafe { std::slice::from_raw_parts(hp, hscratch.bins_total) };
                         let nseed = ctx.tree_seed ^ ((nid as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
                         cands[wid] = best_split_range(ctx, h, gt, ht, parent, nseed, f0..f1);
@@ -3180,6 +3216,7 @@ fn grow_single_pool(
                 }
                 let (gt, ht, parent) = meta[k];
                 let (nid, hp) = fnodes[k];
+                // SAFETY: `hp` указывает на валидный `Hist` длины `bins_total` из `frontier`.
                 let h = unsafe { std::slice::from_raw_parts(hp, hscratch.bins_total) };
                 let nseed = ctx.tree_seed ^ ((nid as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
                 cands[k] = best_split_range(ctx, h, gt, ht, parent, nseed, 0..c.orig_d);
@@ -3189,7 +3226,14 @@ fn grow_single_pool(
 
     let run_part = |wid: usize| {
         let rp = rows_ptr;
-        let (a, b, f, nan_bin, bin, cat_mask, default_left) = unsafe { *shared.part_job.get() };
+        // SAFETY: `part_job` записан `wid == 0` до барьера, а `part_parts[wid]` принадлежит только `wid`.
+        let ((a, b, f, nan_bin, bin, cat_mask, default_left), (lvec, rvec), rslice) = unsafe {
+            (
+                *shared.part_job.get(),
+                &mut *shared.part_parts[wid].get(),
+                std::slice::from_raw_parts(rp.0, len),
+            )
+        };
         let plen = b - a;
         let pt = t.min(plen / 8192).max(1);
         if wid >= pt {
@@ -3198,14 +3242,12 @@ fn grow_single_pool(
         let chunk = plen.div_ceil(pt);
         let start = a + wid * chunk;
         let end = (a + (wid + 1) * chunk).min(b);
-        let (lvec, rvec) = unsafe { &mut *shared.part_parts[wid].get() };
         lvec.clear();
         rvec.clear();
         if start >= end {
             return;
         }
         let col = &c.x_col[f * n..(f + 1) * n];
-        let rslice = unsafe { std::slice::from_raw_parts(rp.0, len) };
         for &i in &rslice[start..end] {
             let cb = col[i as usize] as usize;
             let go_left = if cb == nan_bin {
@@ -3244,10 +3286,15 @@ fn grow_single_pool(
             return;
         }
 
-        let r_mut = unsafe { std::slice::from_raw_parts_mut(rp.0, len) };
-        let sp_mut = unsafe { std::slice::from_raw_parts_mut(sp.0, len) };
-        let pr_mut = unsafe { std::slice::from_raw_parts_mut(pp.0, n) };
-        let gn_mut = unsafe { std::slice::from_raw_parts_mut(gp.0, c.orig_d) };
+        // SAFETY: в фазах координации только `wid == 0` изменяет `rows`, `spare`, `pred` и `gain_by_feature`.
+        let (r_mut, sp_mut, pr_mut, gn_mut) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(rp.0, len),
+                std::slice::from_raw_parts_mut(sp.0, len),
+                std::slice::from_raw_parts_mut(pp.0, n),
+                std::slice::from_raw_parts_mut(gp.0, c.orig_d),
+            )
+        };
         let add = |pr: &mut [f32], rs: &[u32], v: f32| rs.iter().for_each(|&i| pr[i as usize] += v);
 
         let dispatch_hist = |jobs_ab: &[(usize, usize)]| -> Vec<Hist> {
@@ -3263,6 +3310,7 @@ fn grow_single_pool(
             } else if t.min(total / 2048).max(1) > 1 {
                 let rt = t.min(total / 2048).max(1);
                 let piece = (total / rt).max(1024);
+                // SAFETY: `wid == 0` готовит `row_tasks` до барьера, воркеры спят на `barrier.wait()`.
                 let rtasks = unsafe { &mut *shared.row_tasks.get() };
                 rtasks.clear();
                 for (k, &(a, b)) in jobs_ab.iter().enumerate() {
@@ -3280,6 +3328,7 @@ fn grow_single_pool(
                 out = (0..jobs_ab.len()).map(|_| hscratch.take(true)).collect();
                 0
             };
+            // SAFETY: `wid == 0` заполняет `hist_jobs` и `hist_ptrs` до барьера.
             unsafe {
                 *shared.hist_jobs.get() = jobs_ab.to_vec();
                 *shared.hist_ptrs.get() = out.iter_mut().map(|h| h.as_mut_ptr()).collect();
@@ -3326,6 +3375,7 @@ fn grow_single_pool(
             } else {
                 (0, frontier.len())
             };
+            // SAFETY: `wid == 0` заполняет буферы задачи до барьера.
             unsafe {
                 *shared.split_meta.get() = meta_vec;
                 *shared.split_nodes.get() = fnode_vec;
@@ -3341,8 +3391,8 @@ fn grow_single_pool(
             shared.barrier.wait();
 
             let mut node_splits: Vec<(f64, f64, SplitCand)> = Vec::with_capacity(frontier.len());
-            let meta_ref = unsafe { &*shared.split_meta.get() };
-            let cands_ref = unsafe { &*shared.split_cands.get() };
+            // SAFETY: все потоки завершили `run_split` за барьером, читает только `wid == 0`.
+            let (meta_ref, cands_ref) = unsafe { (&*shared.split_meta.get(), &*shared.split_cands.get()) };
             if smode == 1 {
                 let mut best: SplitCand = None;
                 for &cand in cands_ref.iter().flatten() {
@@ -3393,6 +3443,7 @@ fn grow_single_pool(
                     r_mut[a + m_i..b].copy_from_slice(&sp_mut[..k_i]);
                     m_i
                 } else {
+                    // SAFETY: `wid == 0` задаёт параметры `part_job` до барьера.
                     unsafe { *shared.part_job.get() = (a, b, f, nan_bin, bin, cat_mask, default_left); }
                     shared.phase.store(2, Ordering::Release);
                     shared.barrier.wait();
@@ -3402,11 +3453,13 @@ fn grow_single_pool(
                     let mut m_i = 0usize;
                     let mut r_off = 0usize;
                     for slot in shared.part_parts.iter().take(pt) {
+                        // SAFETY: все потоки завершили `run_part` за барьером, читает только `wid == 0`.
                         let (lvec, _) = unsafe { &*slot.get() };
                         r_mut[a + m_i..a + m_i + lvec.len()].copy_from_slice(lvec);
                         m_i += lvec.len();
                     }
                     for slot in shared.part_parts.iter().take(pt) {
+                        // SAFETY: все потоки завершили `run_part` за барьером, читает только `wid == 0`.
                         let (_, rvec) = unsafe { &*slot.get() };
                         sp_mut[r_off..r_off + rvec.len()].copy_from_slice(rvec);
                         r_off += rvec.len();
@@ -3464,6 +3517,7 @@ fn grow_single_pool(
             add(pr_mut, &r_mut[a..b], v);
             hscratch.put(hist);
         }
+        // SAFETY: `tree_res` записывается только `wid == 0` перед финальным барьером.
         unsafe { *tree_res.get() = Some(Tree::Standard { nodes, cat_masks }); }
         shared.phase.store(3, Ordering::Release);
         shared.barrier.wait();
@@ -4203,5 +4257,69 @@ mod tests {
             sum.fetch_add(wid + 1, std::sync::atomic::Ordering::SeqCst);
         });
         assert_eq!(sum.load(std::sync::atomic::Ordering::SeqCst), 10);
+    }
+
+    #[test]
+    fn predict_8_scalar_matches_single_predict() {
+        // Дерево с числовым, категориальным сплитом и NaN default_left=true/false
+        let nodes = vec![
+            Node::split(0, 0.5, None, 1, 2, true),
+            Node::split(1, 0.0, Some(0), 3, 4, false),
+            Node::leaf(10.0),
+            Node::leaf(-1.5),
+            Node::leaf(2.5),
+        ];
+        let cat_masks = vec![0b1010u128];
+        let tree = Tree::Standard { nodes: nodes.clone(), cat_masks: cat_masks.clone() };
+        let rows: [[f32; 2]; 8] = [
+            [0.1, 1.0],
+            [0.1, 2.0],
+            [f32::NAN, 3.0],
+            [0.9, 0.0],
+            [0.2, f32::NAN],
+            [0.5, 0.0],
+            [0.6, 1.0],
+            [0.0, 3.0],
+        ];
+        let flat: Vec<f32> = rows.iter().flatten().copied().collect();
+        let got = predict_8_scalar(&nodes, &cat_masks, &flat, 2);
+        for (k, r) in rows.iter().enumerate() {
+            assert_eq!(got[k], tree.predict(r));
+        }
+
+        // Числовой путь (cat_masks пуст)
+        let num_nodes = vec![
+            Node::split(0, 0.5, None, 1, 2, true),
+            Node::leaf(-1.0),
+            Node::leaf(1.0),
+        ];
+        let num_tree = Tree::Standard { nodes: num_nodes.clone(), cat_masks: Vec::new() };
+        let num_got = predict_8_scalar(&num_nodes, &[], &flat, 2);
+        for (k, r) in rows.iter().enumerate() {
+            assert_eq!(num_got[k], num_tree.predict(r));
+        }
+    }
+
+    #[test]
+    fn tree_shap_unwind_middle_of_path() {
+        // Глубина 4: f0 -> f1 -> f0 -> f2 -> лист (повтор f0 в середине пути проверяет unwind)
+        let nodes = vec![
+            Node::split(0, 0.5, None, 1, 2, true), // 0: f0
+            Node::split(1, 0.5, None, 3, 4, true), // 1: f1
+            Node::leaf(1.0),                       // 2
+            Node::split(0, 0.25, None, 5, 6, true), // 3: f0 повторно
+            Node::leaf(2.0),                       // 4
+            Node::split(2, 0.5, None, 7, 8, true), // 5: f2
+            Node::leaf(3.0),                       // 6
+            Node::leaf(4.0),                       // 7
+            Node::leaf(5.0),                       // 8
+        ];
+        let tree = Tree::Standard { nodes, cat_masks: Vec::new() };
+        for row in [[0.1, 0.1, 0.1], [0.4, 0.1, 0.9], [0.8, 0.9, 0.2]] {
+            let mut phi = [0.0f64; 3];
+            let exp = tree.shap_values(&row, &mut phi);
+            let sum = exp + phi.iter().sum::<f64>();
+            assert!((sum - tree.predict(&row) as f64).abs() < 1e-6);
+        }
     }
 }
