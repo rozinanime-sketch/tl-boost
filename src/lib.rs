@@ -244,6 +244,103 @@ fn threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)
 }
 
+struct PoolState {
+    gen: usize,
+    active: usize,
+    used: usize,
+    stop: bool,
+    job: Option<&'static (dyn Fn(usize) + Sync)>,
+}
+
+/// Постоянный пул потоков на время одного `train()`, чтобы не создавать OS-потоки на каждом узле.
+struct ThreadPool {
+    shared: std::sync::Arc<(std::sync::Mutex<PoolState>, std::sync::Condvar, std::sync::Condvar)>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl ThreadPool {
+    fn new(n_threads: usize) -> Self {
+        let state = PoolState { gen: 0, active: 0, used: 0, stop: false, job: None };
+        let shared = std::sync::Arc::new((
+            std::sync::Mutex::new(state),
+            std::sync::Condvar::new(),
+            std::sync::Condvar::new(),
+        ));
+        let n_workers = n_threads.saturating_sub(1);
+        let mut workers = Vec::with_capacity(n_workers);
+        for wid in 1..=n_workers {
+            let sh = std::sync::Arc::clone(&shared);
+            workers.push(std::thread::spawn(move || {
+                let (lock, cv_work, cv_done) = &*sh;
+                let mut seen_gen = 0usize;
+                loop {
+                    let func = {
+                        let mut st = lock.lock().unwrap();
+                        while !st.stop && st.gen == seen_gen {
+                            st = cv_work.wait(st).unwrap();
+                        }
+                        if st.stop {
+                            return;
+                        }
+                        seen_gen = st.gen;
+                        if wid < st.used { st.job } else { None }
+                    };
+                    if let Some(f) = func {
+                        f(wid);
+                        let mut st = lock.lock().unwrap();
+                        st.active -= 1;
+                        if st.active == 0 {
+                            cv_done.notify_one();
+                        }
+                    }
+                }
+            }));
+        }
+        ThreadPool { shared, workers }
+    }
+
+    fn run<F: Fn(usize) + Sync>(&self, n_threads: usize, f: &F) {
+        let used = n_threads.min(self.workers.len() + 1).max(1);
+        if used <= 1 {
+            f(0);
+            return;
+        }
+        let dyn_f: &(dyn Fn(usize) + Sync) = f;
+        // SAFETY: главный поток ждёт завершения всех воркеров (`st.active == 0`) и обнуляет `st.job`
+        // до выхода из `run`, поэтому ссылка `dyn_f` гарантированно валидна всё время работы воркеров.
+        let static_f: &'static (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute(dyn_f) };
+        let (lock, cv_work, cv_done) = &*self.shared;
+        {
+            let mut st = lock.lock().unwrap();
+            st.job = Some(static_f);
+            st.used = used;
+            st.active = used - 1;
+            st.gen += 1;
+            cv_work.notify_all();
+        }
+        f(0);
+        let mut st = lock.lock().unwrap();
+        while st.active > 0 {
+            st = cv_done.wait(st).unwrap();
+        }
+        st.job = None;
+    }
+}
+
+impl Drop for ThreadPool {
+    fn drop(&mut self) {
+        let (lock, cv_work, _) = &*self.shared;
+        {
+            let mut st = lock.lock().unwrap();
+            st.stop = true;
+            cv_work.notify_all();
+        }
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+    }
+}
+
 /// xorshift64*: случайные числа для выбора строк и признаков, воспроизводимые по затравке.
 struct Rng(u64);
 
@@ -321,25 +418,28 @@ impl RankTables {
 
 /// Градиенты LambdaRank по потокам: группы делятся на куски подряд, у каждого куска — свой
 /// отрезок g и h.
-fn lambdarank_grads(scores: &[f32], y: &[f32], groups: &[usize], rt: &RankTables, g: &mut [f32], h: &mut [f32]) {
+fn lambdarank_grads(pool: &ThreadPool, scores: &[f32], y: &[f32], groups: &[usize], rt: &RankTables, g: &mut [f32], h: &mut [f32]) {
     let t = threads().min(groups.len() / 256).max(1);
     if t == 1 {
         return lambdarank_part(scores, y, groups, &rt.gains, &rt.discs, &rt.meta, g, h);
     }
     let per = groups.len().div_ceil(t);
-    std::thread::scope(|sc| {
-        let (mut g, mut h, mut row, mut g0) = (g, h, 0usize, 0usize);
-        for part in groups.chunks(per) {
-            let rows: usize = part.iter().sum();
-            let (gp, gr) = std::mem::take(&mut g).split_at_mut(rows);
-            let (hp, hr) = std::mem::take(&mut h).split_at_mut(rows);
-            let (s, l) = (&scores[row..row + rows], &y[row..row + rows]);
-            let gains_p = &rt.gains[row..row + rows];
-            let discs = &rt.discs;
-            let meta_p = &rt.meta[g0..g0 + part.len()];
-            sc.spawn(move || lambdarank_part(s, l, part, gains_p, discs, meta_p, gp, hp));
-            (g, h, row, g0) = (gr, hr, row + rows, g0 + part.len());
-        }
+    let mut chunks = Vec::with_capacity(t);
+    let (mut g_rem, mut h_rem, mut row, mut g0) = (g, h, 0usize, 0usize);
+    for part in groups.chunks(per) {
+        let rows: usize = part.iter().sum();
+        let (gp, gr) = std::mem::take(&mut g_rem).split_at_mut(rows);
+        let (hp, hr) = std::mem::take(&mut h_rem).split_at_mut(rows);
+        chunks.push(std::sync::Mutex::new((part, row, g0, rows, gp, hp)));
+        (g_rem, h_rem, row, g0) = (gr, hr, row + rows, g0 + part.len());
+    }
+    pool.run(chunks.len(), &|wid| {
+        let mut guard = chunks[wid].lock().unwrap();
+        let (part, row, g0, rows, gp, hp) = &mut *guard;
+        let (s, l) = (&scores[*row..*row + *rows], &y[*row..*row + *rows]);
+        let gains_p = &rt.gains[*row..*row + *rows];
+        let meta_p = &rt.meta[*g0..*g0 + part.len()];
+        lambdarank_part(s, l, part, gains_p, &rt.discs, meta_p, gp, hp);
     });
 }
 
@@ -548,6 +648,7 @@ fn train_inner(
     let mut unit_order: Vec<usize> = (0..units.len()).collect();
     let mut unit_scores: Vec<f32> = vec![0.0; units.len()];
     let rank_tables = (objective == Objective::LambdaRank).then(|| RankTables::new(&data.y, &data.groups));
+    let pool = ThreadPool::new(threads());
     let mut val_pred = val.map(|v| vec![base; v.n()]);
     let mut best_loss = f32::INFINITY;
     let mut best_trees = 0usize;
@@ -565,7 +666,7 @@ fn train_inner(
             Objective::LambdaRank => {
                 g.fill(0.0);
                 h.fill(0.0);
-                lambdarank_grads(&pred, &data.y, &data.groups, rank_tables.as_ref().unwrap(), &mut g, &mut h);
+                lambdarank_grads(&pool, &pred, &data.y, &data.groups, rank_tables.as_ref().unwrap(), &mut g, &mut h);
             }
             Objective::Regression => {
                 for i in 0..n {
@@ -619,7 +720,7 @@ fn train_inner(
             features[(rng.next() * d as f32) as usize % d.max(1)] = true;
         }
         let cols = Columns { x_bin: &x_bin, x_col: &x_col, d, bins: &bins, edges: &edges };
-        let tree = grow(&cols, &g, &h, params, rows, &features, &mut gain_by_feature, &mut pred);
+        let tree = grow(&pool, &cols, &g, &h, params, rows, &features, &mut gain_by_feature, &mut pred);
         // строки вне подвыборки — обычным проходом по дереву (для больших данных — параллельно)
         if use_goss || params.subsample < 1.0 {
             if n >= 8192 {
@@ -718,38 +819,37 @@ fn histogram(x_bin: &[u8], d: usize, bins: &Bins, g: &[f32], h: &[f32], rows: &[
     hist
 }
 
+type Hist = Vec<(f64, f64)>;
+
 /// Гистограммы нескольких узлов сразу: строки всех узлов режутся на куски, каждый поток
-/// накапливает свой локальный буфер на узел без лишних аллокаций.
-fn histograms(c: &Columns, g: &[f32], h: &[f32], jobs: &[&[u32]]) -> Vec<Vec<(f64, f64)>> {
+/// накапливает свой локальный буфер на узел без пересоздания OS-потоков.
+fn histograms(pool: &ThreadPool, c: &Columns, g: &[f32], h: &[f32], jobs: &[&[u32]]) -> Vec<Hist> {
     let total: usize = jobs.iter().map(|j| j.len()).sum();
-    let t = threads().min(total / 8192).max(1);
+    let t = threads().min(total / 2048).max(1);
     if t == 1 {
         return jobs.iter().map(|j| histogram(c.x_bin, c.d, c.bins, g, h, j)).collect();
     }
-    let piece = (total / (t * 4)).max(2048);
+    let piece = (total / (t * 4)).max(1024);
     let tasks: Vec<(usize, &[u32])> =
         jobs.iter().enumerate().flat_map(|(k, j)| j.chunks(piece).map(move |p| (k, p))).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut out: Vec<Vec<(f64, f64)>> = (0..jobs.len()).map(|_| vec![(0.0, 0.0); c.bins.total]).collect();
-    let partials: Vec<Vec<Vec<(f64, f64)>>> = std::thread::scope(|sc| {
-        let hs: Vec<_> = (0..t)
-            .map(|_| {
-                sc.spawn(|| {
-                    let mut local: Vec<Vec<(f64, f64)>> = Vec::new();
-                    loop {
-                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(&(job, rows)) = tasks.get(k) else { break local };
-                        if local.is_empty() {
-                            local = (0..jobs.len()).map(|_| vec![(0.0, 0.0); c.bins.total]).collect();
-                        }
-                        histogram_into(c.x_bin, c.d, c.bins, g, h, rows, &mut local[job]);
-                    }
-                })
-            })
-            .collect();
-        hs.into_iter().map(|hdl| hdl.join().expect("histogram thread panicked")).collect()
+    let partials: Vec<std::sync::Mutex<Vec<Hist>>> =
+        (0..t).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+    pool.run(t, &|wid| {
+        let mut local: Vec<Vec<(f64, f64)>> = Vec::new();
+        loop {
+            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(&(job, rows)) = tasks.get(k) else { break };
+            if local.is_empty() {
+                local = (0..jobs.len()).map(|_| vec![(0.0, 0.0); c.bins.total]).collect();
+            }
+            histogram_into(c.x_bin, c.d, c.bins, g, h, rows, &mut local[job]);
+        }
+        *partials[wid].lock().unwrap() = local;
     });
-    for local in partials {
+    let mut out: Vec<Vec<(f64, f64)>> = (0..jobs.len()).map(|_| vec![(0.0, 0.0); c.bins.total]).collect();
+    for slot in partials {
+        let local = slot.into_inner().unwrap();
         for (dst, src) in out.iter_mut().zip(local) {
             for (o, v) in dst.iter_mut().zip(src) {
                 o.0 += v.0;
@@ -775,6 +875,7 @@ struct Columns<'a> {
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::type_complexity)]
 fn grow(
+    pool: &ThreadPool,
     c: &Columns,
     g: &[f32],
     h: &[f32],
@@ -788,7 +889,7 @@ fn grow(
     let leaf = |gs: f64, hs: f64| (-soft_thresh(gs, p.alpha as f64) / (hs + p.lambda as f64)) as f32 * p.learning_rate;
     let mut nodes = vec![Node::Leaf(0.0)];
     let mut spare = vec![0u32; len];
-    let root = histograms(c, g, h, &[&rows]).pop().expect("one job");
+    let root = histograms(pool, c, g, h, &[&rows]).pop().expect("one job");
     let add = |pred: &mut [f32], rows: &[u32], v: f32| rows.iter().for_each(|&i| pred[i as usize] += v);
     // (номер узла, отрезок rows, гистограмма)
     let mut frontier: Vec<(usize, usize, usize, Vec<(f64, f64)>)> = vec![(0, 0, len, root)];
@@ -843,7 +944,7 @@ fn grow(
         }
         let small: Vec<&[u32]> =
             split.iter().map(|&(_, _, a, m, b, _, left)| if left { &rows[a..m] } else { &rows[m..b] }).collect();
-        let small = histograms(c, g, h, &small);
+        let small = histograms(pool, c, g, h, &small);
         frontier = Vec::new();
         for ((li, ri, a, m, b, hist, left), hs) in split.into_iter().zip(small) {
             let hb: Vec<(f64, f64)> = hist.iter().zip(&hs).map(|(a, b)| (a.0 - b.0, a.1 - b.1)).collect();

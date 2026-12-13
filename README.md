@@ -37,7 +37,7 @@ Measured on the same machine and datasets under matched settings (`8 threads`, `
 |---|---|---|---|
 | `LightGBM` (`8 threads, 64 bins`) | 96.6% | 0.0871 | **0.23 s** |
 | `XGBoost` (`8 threads, 64 bins`) | 96.2% | 0.0923 | **0.31 s** |
-| **`tl-boost` (default)** | 96.33% | 0.0925 | 0.6 s |
+| **`tl-boost` (default)** | 96.33% | 0.0925 | **0.5 s** |
 | **`tl-boost` (GOSS 0.2/0.1)** | **96.78%** | 0.0882 | 0.7 s |
 | `CatBoost` (default bins) | 96.5% | 0.0968 | 0.8 s |
 
