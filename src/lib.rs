@@ -798,7 +798,15 @@ fn train_inner(
     let n_bins: Vec<usize> = (0..d)
         .map(|f| if cat_counts[f] > 0 { cat_counts[f] + 1 } else { edges[f].len() + 2 })
         .collect();
-    let bins = Bins::new(&n_bins);
+    let efb = EfbPlan::build(n, d, &x_col, &edges, &n_bins, &cat_counts);
+    let hist_x_bin: Vec<u8>;
+    let (hist_x_ref, hist_d, bins) = if let Some(ref plan) = efb {
+        hist_x_bin = plan.pack_rows(&x_col, n);
+        let b = Bins::new(&plan.bundle_bins);
+        (hist_x_bin.as_slice(), plan.bundle_bins.len(), b)
+    } else {
+        (x_bin.as_slice(), d, Bins::new(&n_bins))
+    };
     let has_weights = !options.weights.is_empty();
 
     let base = match objective {
@@ -855,7 +863,17 @@ fn train_inner(
         if !features.contains(&true) {
             features[(rng.next() * d as f32) as usize % d.max(1)] = true;
         }
-        let cols = Columns { x_bin: &x_bin, x_col: &x_col, d, bins: &bins, edges: &edges, cat_counts: &cat_counts };
+        let cols = Columns {
+            x_bin: hist_x_ref,
+            x_col: &x_col,
+            d: hist_d,
+            orig_d: d,
+            bins: &bins,
+            orig_n_bins: &n_bins,
+            edges: &edges,
+            cat_counts: &cat_counts,
+            efb: efb.as_ref(),
+        };
 
         if objective == Objective::Multiclass {
             for i in 0..n {
@@ -1144,9 +1162,163 @@ struct Columns<'a> {
     x_bin: &'a [u8],
     x_col: &'a [u8],
     d: usize,
+    orig_d: usize,
     bins: &'a Bins,
+    orig_n_bins: &'a [usize],
     edges: &'a [Vec<f32>],
     cat_counts: &'a [usize],
+    efb: Option<&'a EfbPlan>,
+}
+
+/// Exclusive Feature Bundling (EFB): склейка непересекающихся разреженных признаков в один u8-столбец.
+struct EfbItem {
+    orig_f: usize,
+    b_off: usize,
+    nb_orig: usize,
+    zero_bin: usize,
+}
+
+enum EfbCol {
+    Single(usize),
+    Bundle(Vec<EfbItem>),
+}
+
+struct EfbPlan {
+    cols: Vec<EfbCol>,
+    bundle_bins: Vec<usize>,
+    /// Для каждого исходного признака: (bundle_col_idx, item_idx_or_0)
+    feat_to_col: Vec<(usize, Option<usize>)>,
+}
+
+impl EfbPlan {
+    fn build(n: usize, d: usize, x_col: &[u8], edges: &[Vec<f32>], n_bins: &[usize], cat_counts: &[usize]) -> Option<Self> {
+        if d < 32 || n < 32 {
+            return None;
+        }
+        let mut sparse: Vec<(usize, usize, usize)> = Vec::new(); // (f, nz_count, zero_bin)
+        let mut is_sparse = vec![false; d];
+        for f in 0..d {
+            if cat_counts[f] > 0 || edges[f].is_empty() {
+                continue;
+            }
+            let nb = n_bins[f];
+            let nan_bin = nb - 1;
+            let zero_bin = bin_of(&edges[f], 0.0) as usize;
+            let col = &x_col[f * n..(f + 1) * n];
+            let mut nz = 0usize;
+            let mut has_nan = false;
+            for &b in col {
+                let bu = b as usize;
+                if bu == nan_bin {
+                    has_nan = true;
+                    break;
+                }
+                if bu != zero_bin {
+                    nz += 1;
+                }
+            }
+            if !has_nan && nz > 0 && nz * 4 <= n {
+                sparse.push((f, nz, zero_bin));
+                is_sparse[f] = true;
+            }
+        }
+        if sparse.len() < 2 {
+            return None;
+        }
+        sparse.sort_by_key(|a| std::cmp::Reverse(a.1));
+
+        let mut bundles: Vec<(Vec<EfbItem>, usize)> = Vec::new(); // (items, used_bins_including_zero)
+        for (f, _, zero_bin) in sparse {
+            let nb = n_bins[f];
+            let need = nb - 2; // ненулевые обычные корзины (без zero_bin и nan_bin)
+            if need == 0 || need > 253 {
+                is_sparse[f] = false;
+                continue;
+            }
+            let col_f = &x_col[f * n..(f + 1) * n];
+            let mut placed = false;
+            for (items, used) in &mut bundles {
+                if *used + need > 254 {
+                    continue;
+                }
+                let conflict = items.iter().any(|it| {
+                    let col_o = &x_col[it.orig_f * n..(it.orig_f + 1) * n];
+                    col_f.iter().zip(col_o.iter()).any(|(&a, &b)| a as usize != zero_bin && b as usize != it.zero_bin)
+                });
+                if !conflict {
+                    items.push(EfbItem { orig_f: f, b_off: *used, nb_orig: nb, zero_bin });
+                    *used += need;
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed {
+                bundles.push((vec![EfbItem { orig_f: f, b_off: 1, nb_orig: nb, zero_bin }], 1 + need));
+            }
+        }
+
+        let mut cols = Vec::new();
+        let mut bundle_bins = Vec::new();
+        let mut feat_to_col = vec![(0usize, None); d];
+        for f in 0..d {
+            if !is_sparse[f] {
+                let c_idx = cols.len();
+                feat_to_col[f] = (c_idx, None);
+                cols.push(EfbCol::Single(f));
+                bundle_bins.push(n_bins[f]);
+            }
+        }
+        let mut bundled_any = false;
+        for (items, used) in bundles {
+            if items.len() == 1 {
+                let f = items[0].orig_f;
+                let c_idx = cols.len();
+                feat_to_col[f] = (c_idx, None);
+                cols.push(EfbCol::Single(f));
+                bundle_bins.push(n_bins[f]);
+            } else {
+                bundled_any = true;
+                let c_idx = cols.len();
+                for (i_idx, it) in items.iter().enumerate() {
+                    feat_to_col[it.orig_f] = (c_idx, Some(i_idx));
+                }
+                cols.push(EfbCol::Bundle(items));
+                bundle_bins.push(used);
+            }
+        }
+        if !bundled_any {
+            return None;
+        }
+        Some(EfbPlan { cols, bundle_bins, feat_to_col })
+    }
+
+    fn pack_rows(&self, x_col: &[u8], n: usize) -> Vec<u8> {
+        let d_eff = self.cols.len();
+        let mut out = vec![0u8; n * d_eff];
+        for (c_idx, col_def) in self.cols.iter().enumerate() {
+            match col_def {
+                EfbCol::Single(f) => {
+                    let src = &x_col[f * n..(f + 1) * n];
+                    for (i, &b) in src.iter().enumerate() {
+                        out[i * d_eff + c_idx] = b;
+                    }
+                }
+                EfbCol::Bundle(items) => {
+                    for it in items {
+                        let src = &x_col[it.orig_f * n..(it.orig_f + 1) * n];
+                        for (i, &b) in src.iter().enumerate() {
+                            let bu = b as usize;
+                            if bu != it.zero_bin {
+                                let mapped = it.b_off + if bu > it.zero_bin { bu - 1 } else { bu };
+                                out[i * d_eff + c_idx] = mapped as u8;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Одно дерево по уровням: у каждого узла — свой отрезок общего списка строк и гистограмма
@@ -1181,7 +1353,7 @@ fn grow(
         let mut split = Vec::new();
         for (node, a, b, hist) in frontier {
             let (gt, ht) = totals(bins, &hist);
-            let Some((f, bin, cat_mask, default_left, gain)) = best_split(bins, c.cat_counts, &hist, gt, ht, p, features) else {
+            let Some((f, bin, cat_mask, default_left, gain)) = best_split(c, &hist, gt, ht, p, features) else {
                 let v = leaf(gt, ht);
                 nodes[node] = Node::Leaf(v);
                 add(pred, &rows[a..b], v);
@@ -1190,7 +1362,7 @@ fn grow(
             gain_by_feature[f] += gain;
             // устойчивое разбиение отрезка: левые — в начало rows, правые — через spare
             let col = &c.x_col[f * n..(f + 1) * n];
-            let nan_bin = bins.n_bins[f] - 1;
+            let nan_bin = c.orig_n_bins[f] - 1;
             let (mut m, mut k) = (a, 0);
             for t in a..b {
                 let i = rows[t];
@@ -1212,23 +1384,50 @@ fn grow(
             }
             rows[m..b].copy_from_slice(&spare[..k]);
             // суммы детей — из гистограммы родителя по признаку разбиения
-            let row = &hist[bins.offset[f]..bins.offset[f] + bins.n_bins[f]];
-            let (mut gl, mut hl) = if cat_mask != 0 {
+            let (gl, hl) = if let Some((col_idx, Some(item_idx))) = c.efb.map(|e| e.feat_to_col[f]) {
+                let EfbCol::Bundle(ref items) = c.efb.unwrap().cols[col_idx] else { unreachable!() };
+                let it = &items[item_idx];
+                let brow = &hist[bins.offset[col_idx]..bins.offset[col_idx] + bins.n_bins[col_idx]];
+                let nz_cnt = it.nb_orig - 2;
+                let (mut nz_g, mut nz_h) = (0.0f64, 0.0f64);
+                for &(bg, bh) in &brow[it.b_off..it.b_off + nz_cnt] {
+                    nz_g += bg;
+                    nz_h += bh;
+                }
+                let (zg, zh) = (gt - nz_g, ht - nz_h);
                 let (mut s0, mut s1) = (0.0f64, 0.0f64);
-                for (cb, &(cg, ch)) in row.iter().enumerate().take(nan_bin) {
-                    if ((cat_mask >> (cb as u32)) & 1) != 0 {
-                        s0 += cg;
-                        s1 += ch;
+                for ob in 0..=bin {
+                    if ob == it.zero_bin {
+                        s0 += zg;
+                        s1 += zh;
+                    } else {
+                        let mapped = it.b_off + if ob > it.zero_bin { ob - 1 } else { ob };
+                        s0 += brow[mapped].0;
+                        s1 += brow[mapped].1;
                     }
                 }
                 (s0, s1)
             } else {
-                row[..=bin].iter().fold((0.0f64, 0.0f64), |(a, b), c| (a + c.0, b + c.1))
+                let col_idx = c.efb.map_or(f, |e| e.feat_to_col[f].0);
+                let row = &hist[bins.offset[col_idx]..bins.offset[col_idx] + bins.n_bins[col_idx]];
+                let (mut s0, mut s1) = if cat_mask != 0 {
+                    let (mut c0, mut c1) = (0.0f64, 0.0f64);
+                    for (cb, &(cg, ch)) in row.iter().enumerate().take(nan_bin) {
+                        if ((cat_mask >> (cb as u32)) & 1) != 0 {
+                            c0 += cg;
+                            c1 += ch;
+                        }
+                    }
+                    (c0, c1)
+                } else {
+                    row[..=bin].iter().fold((0.0f64, 0.0f64), |(a, b), c| (a + c.0, b + c.1))
+                };
+                if default_left {
+                    s0 += row[nan_bin].0;
+                    s1 += row[nan_bin].1;
+                }
+                (s0, s1)
             };
-            if default_left {
-                gl += row[nan_bin].0;
-                hl += row[nan_bin].1;
-            }
             let (li, ri) = (nodes.len(), nodes.len() + 1);
             let (vl, vr) = (leaf(gl, hl), leaf(gt - gl, ht - hl));
             nodes.push(Node::Leaf(vl));
@@ -1283,31 +1482,65 @@ fn soft_thresh(g: f64, alpha: f64) -> f64 {
 
 /// Лучшее разбиение узла по его гистограмме: (признак, корзина, cat_mask, default_left, выигрыш).
 fn best_split(
-    bins: &Bins,
-    cat_counts: &[usize],
+    c: &Columns,
     hist: &[(f64, f64)],
     gt: f64,
     ht: f64,
     p: &Params,
     features: &[bool],
 ) -> Option<(usize, usize, u128, bool, f64)> {
+    let bins = c.bins;
     let (lambda, alpha, gamma) = (p.lambda as f64, p.alpha as f64, p.min_split_gain as f64);
     let min_h = p.min_child_hessian as f64;
     let gt_s = soft_thresh(gt, alpha);
     let parent = gt_s * gt_s / (ht + lambda);
     let mut best: Option<(usize, usize, u128, bool, f64)> = None;
     let mut cat_order: Vec<(usize, f64, f64, f64)> = Vec::new();
-    for f in 0..bins.n_bins.len() {
-        let nb = bins.n_bins[f];
+    for f in 0..c.orig_d {
+        let nb = c.orig_n_bins[f];
         // nb - 1 — корзина NaN, поэтому для сплита нужно минимум 2 обычных корзины (nb >= 3)
         if nb < 3 || !features[f] {
             continue;
         }
-        let row = &hist[bins.offset[f]..bins.offset[f] + nb];
+        if let Some((col_idx, Some(item_idx))) = c.efb.map(|e| e.feat_to_col[f]) {
+            let EfbCol::Bundle(ref items) = c.efb.unwrap().cols[col_idx] else { continue };
+            let it = &items[item_idx];
+            let brow = &hist[bins.offset[col_idx]..bins.offset[col_idx] + bins.n_bins[col_idx]];
+            let nz_cnt = it.nb_orig - 2;
+            let (mut nz_g, mut nz_h) = (0.0f64, 0.0f64);
+            for &(bg, bh) in &brow[it.b_off..it.b_off + nz_cnt] {
+                nz_g += bg;
+                nz_h += bh;
+            }
+            let (zg, zh) = (gt - nz_g, ht - nz_h);
+            let (mut gl, mut hl) = (0f64, 0f64);
+            for ob in 0..nb - 2 {
+                let (bg, bh) = if ob == it.zero_bin {
+                    (zg, zh)
+                } else {
+                    let mapped = it.b_off + if ob > it.zero_bin { ob - 1 } else { ob };
+                    brow[mapped]
+                };
+                gl += bg;
+                hl += bh;
+                let (gr, hr) = (gt - gl, ht - hl);
+                if hl < min_h || hr < min_h {
+                    continue;
+                }
+                let (gls, grs) = (soft_thresh(gl, alpha), soft_thresh(gr, alpha));
+                let gain = gls * gls / (hl + lambda) + grs * grs / (hr + lambda) - parent - gamma;
+                if gain > 1e-9 && best.is_none_or(|(_, _, _, _, b)| gain > b) {
+                    best = Some((f, ob, 0, true, gain));
+                }
+            }
+            continue;
+        }
+        let col_idx = c.efb.map_or(f, |e| e.feat_to_col[f].0);
+        let row = &hist[bins.offset[col_idx]..bins.offset[col_idx] + bins.n_bins[col_idx]];
         let (nan_g, nan_h) = row[nb - 1];
         let dirs: &[bool] = if nan_h > 0.0 { &[true, false] } else { &[true] };
 
-        if cat_counts[f] > 0 {
+        if c.cat_counts[f] > 0 {
             cat_order.clear();
             for (cb, &(bg, bh)) in row.iter().enumerate().take(nb - 1) {
                 if bh > 0.0 {

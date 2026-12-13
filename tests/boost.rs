@@ -223,3 +223,27 @@ fn categorical_split_and_sample_weights_work() {
         assert_eq!(back.predict(te.row(i)), m.predict(te.row(i)));
     }
 }
+
+#[test]
+fn efb_bundles_sparse_one_hot_features() {
+    // 40 разреженных признаков (один активный индекс из 40 на строку -> 0 конфликтов -> EFB склеит в 1 бандл)
+    let mut r = Lcg(123);
+    let d = 40;
+    let mut make = |n: usize| -> Dataset {
+        let mut x = vec![0.0f32; n * d];
+        let mut y = Vec::with_capacity(n);
+        for i in 0..n {
+            let active = ((r.next() * d as f32) as usize).min(d - 1);
+            x[i * d + active] = 1.0;
+            y.push(if active < 10 { 1.0 } else { 0.0 });
+        }
+        Dataset { x, d, y, groups: Vec::new() }
+    };
+    let (tr, te) = (make(1600), make(400));
+    let names: Vec<String> = (0..d).map(|i| format!("oh_{i}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let p = Params { trees: 60, depth: 3, ..Params::default() };
+    let m = train(&tr, Objective::Logistic, &p, &refs);
+    let acc = (0..te.n()).filter(|&i| (m.probability(te.row(i)) > 0.5) == (te.y[i] > 0.5)).count() as f32 / te.n() as f32;
+    assert!(acc > 0.95, "efb accuracy {acc}");
+}

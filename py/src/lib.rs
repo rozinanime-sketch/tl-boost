@@ -163,8 +163,8 @@ impl TLBooster {
     }
 }
 
-#[pymodule]
-fn tl_boost(m: &Bound<'_, PyModule>) -> PyResult<()> {
+#[pymodule(name = "tl_boost")]
+fn tl_boost_mod(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TLBooster>()?;
     Ok(())
 }
