@@ -1108,10 +1108,30 @@ fn histogram(x_bin: &[u8], d: usize, bins: &Bins, g: &[f32], h: &[f32], rows: &[
     hist
 }
 
-/// Гистограммы нескольких узлов сразу: строки всех узлов режутся на куски, каждый поток
-/// переиспользует свой скретч-буфер без аллокаций и без пересоздания OS-потоков.
+/// Гистограммы нескольких узлов сразу:
+/// - когда узлов много (`jobs.len() >= 4`), распределяем целые узлы между потоками (node-parallel:
+///   ноль дубликатов гистограмм и ноль редукции);
+/// - когда узлов мало, режем строки на куски (row-parallel) с переиспользованием скретч-арены.
 fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, g: &[f32], h: &[f32], jobs: &[&[u32]]) -> Vec<Hist> {
     let total: usize = jobs.iter().map(|j| j.len()).sum();
+    let max_job = jobs.iter().map(|j| j.len()).max().unwrap_or(0);
+    if jobs.len() >= 4 && total >= 2048 && max_job < 8192 {
+        let tn = threads().min(jobs.len());
+        if tn > 1 {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Hist>> =
+                (0..jobs.len()).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+            pool.run(tn, &|_wid| {
+                loop {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&rows) = jobs.get(k) else { break };
+                    let hbuf = histogram(c.x_bin, c.d, c.bins, g, h, rows);
+                    *slots[k].lock().unwrap() = hbuf;
+                }
+            });
+            return slots.into_iter().map(|s| s.into_inner().unwrap()).collect();
+        }
+    }
     let t = threads().min(total / 2048).max(1);
     if t == 1 {
         return jobs.iter().map(|j| histogram(c.x_bin, c.d, c.bins, g, h, j)).collect();
