@@ -708,7 +708,8 @@ fn train_inner(
                         if is_cat(f) {
                             *dst = Some(Vec::new());
                         } else {
-                            let mut col: Vec<f32> = (0..n).map(|i| data.x[i * d + f]).collect();
+                            let step = if n > 65_536 { (n / 32_768).max(1) } else { 1 };
+                            let mut col: Vec<f32> = (0..n).step_by(step).map(|i| data.x[i * d + f]).collect();
                             *dst = Some(bin_edges(&mut col, max_bins));
                         }
                     }
@@ -722,7 +723,8 @@ fn train_inner(
                 if is_cat(f) {
                     Vec::new()
                 } else {
-                    bin_edges(&mut (0..n).map(|i| data.x[i * d + f]).collect(), max_bins)
+                    let step = if n > 65_536 { (n / 32_768).max(1) } else { 1 };
+                    bin_edges(&mut (0..n).step_by(step).map(|i| data.x[i * d + f]).collect(), max_bins)
                 }
             })
             .collect()
@@ -1465,9 +1467,12 @@ fn grow(
             split.iter().map(|&(_, _, a, m, b, _, left)| if left { &rows[a..m] } else { &rows[m..b] }).collect();
         let small = histograms(pool, hscratch, c, g, h, &small);
         frontier = Vec::new();
-        for ((li, ri, a, m, b, hist, left), hs) in split.into_iter().zip(small) {
-            let hb: Hist = hist.iter().zip(&hs).map(|(a, b)| (a.0 - b.0, a.1 - b.1)).collect();
-            let (hl_, hr_) = if left { (hs, hb) } else { (hb, hs) };
+        for ((li, ri, a, m, b, mut hist, left), hs) in split.into_iter().zip(small) {
+            for (pa, sb) in hist.iter_mut().zip(&hs) {
+                pa.0 -= sb.0;
+                pa.1 -= sb.1;
+            }
+            let (hl_, hr_) = if left { (hs, hist) } else { (hist, hs) };
             frontier.push((li, a, m, hl_));
             frontier.push((ri, m, b, hr_));
         }

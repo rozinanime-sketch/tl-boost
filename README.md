@@ -29,7 +29,7 @@ Measured on the same machine and datasets under matched settings (`8 threads`, `
 | Engine | top-1 | top-3 | NDCG@3 | Train time |
 |---|---|---|---|---|
 | `LightGBM` (`8 threads, 64 bins`) | 96.7% | 99.4% | 0.9762 | **1.79 s** |
-| **`tl-boost`** (`8 threads, 64 bins`) | **96.9%** | 99.3% | 0.9759 | **2.0 s** |
+| **`tl-boost`** (`8 threads, 64 bins`) | **96.8%** | **99.5%** | 0.9759 | **1.9 s** |
 | `XGBoost` (`8 threads, 64 bins`) | 96.7% | 99.4% | 0.9760 | 3.55 s |
 | `CatBoost (YetiRank)` (default bins) | 96.7% | 99.5% | 0.9775 | 17.3 s |
 
