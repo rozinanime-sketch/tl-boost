@@ -31,6 +31,7 @@ pub enum Objective {
     LambdaRank,
     Regression,
     Huber,
+    Quantile,
     Multiclass,
 }
 
@@ -84,6 +85,8 @@ pub struct Params {
     pub goss_other: f32,
     /// Порог δ для Pseudo-Huber loss (при Objective::Huber).
     pub huber_delta: f32,
+    /// Целевой квантиль `q ∈ (0, 1)` для Pinball loss (при `Objective::Quantile`, по умолчанию `0.5` — медиана).
+    pub quantile: f32,
     /// Leaf-wise рост (как в LightGBM): при `max_leaves >= 2` на каждом шаге делится лист с
     /// максимальным выигрышем (до `max_leaves` листьев); `depth == 0` снимает ограничение глубины.
     pub max_leaves: usize,
@@ -116,6 +119,7 @@ impl Default for Params {
             goss_top: 1.0,
             goss_other: 1.0,
             huber_delta: 1.0,
+            quantile: 0.5,
             max_leaves: 0,
             symmetric: false,
             mvs: false,
@@ -611,6 +615,7 @@ impl Model {
             Objective::LambdaRank => "lambdarank",
             Objective::Regression => "regression",
             Objective::Huber => "huber",
+            Objective::Quantile => "quantile",
             Objective::Multiclass => "multiclass",
         };
         writeln!(s, "objective {obj}").unwrap();
@@ -674,6 +679,7 @@ impl Model {
             "lambdarank" => Objective::LambdaRank,
             "regression" => Objective::Regression,
             "huber" => Objective::Huber,
+            "quantile" => Objective::Quantile,
             "multiclass" => Objective::Multiclass,
             o => return Err(format!("unknown objective {o}")),
         };
@@ -787,6 +793,27 @@ fn threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)
 }
 
+#[cfg(feature = "rayon")]
+struct ThreadPool;
+
+#[cfg(feature = "rayon")]
+impl ThreadPool {
+    fn new(_n_threads: usize) -> Self {
+        ThreadPool
+    }
+
+    fn run<F: Fn(usize) + Sync>(&self, n_threads: usize, f: &F) {
+        use rayon::prelude::*;
+        let used = n_threads.min(rayon::current_num_threads()).max(1);
+        if used <= 1 {
+            f(0);
+            return;
+        }
+        (0..used).into_par_iter().for_each(f);
+    }
+}
+
+#[cfg(not(feature = "rayon"))]
 struct PoolState {
     gen: usize,
     active: usize,
@@ -796,11 +823,13 @@ struct PoolState {
 }
 
 /// Постоянный пул потоков на время одного `train()`, чтобы не создавать OS-потоки на каждом узле.
+#[cfg(not(feature = "rayon"))]
 struct ThreadPool {
     shared: std::sync::Arc<(std::sync::Mutex<PoolState>, std::sync::Condvar, std::sync::Condvar)>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
+#[cfg(not(feature = "rayon"))]
 impl ThreadPool {
     fn new(n_threads: usize) -> Self {
         let state = PoolState { gen: 0, active: 0, used: 0, stop: false, job: None };
@@ -870,6 +899,7 @@ impl ThreadPool {
     }
 }
 
+#[cfg(not(feature = "rayon"))]
 impl Drop for ThreadPool {
     fn drop(&mut self) {
         let (lock, cv_work, _) = &*self.shared;
@@ -1097,7 +1127,7 @@ pub fn train_with_early_stopping(
     train_inner(data, Some(val), objective, params, feature_names, patience.max(1), TrainOptions::default())
 }
 
-fn eval_loss(objective: Objective, val: &Dataset, pred: &[f32], n_classes: usize) -> f32 {
+fn eval_loss(objective: Objective, val: &Dataset, pred: &[f32], n_classes: usize, quantile: f32) -> f32 {
     match objective {
         Objective::Logistic => {
             let eps = 1e-7f32;
@@ -1124,6 +1154,19 @@ fn eval_loss(objective: Objective, val: &Dataset, pred: &[f32], n_classes: usize
                 .map(|(&y, &p)| {
                     let r = p - y;
                     (1.0 + r * r).sqrt() - 1.0
+                })
+                .sum();
+            sum / val.n().max(1) as f32
+        }
+        Objective::Quantile => {
+            let q = quantile.clamp(0.01, 0.99);
+            let sum: f32 = val
+                .y
+                .iter()
+                .zip(pred.iter())
+                .map(|(&y, &p)| {
+                    let r = y - p;
+                    if r >= 0.0 { q * r } else { (q - 1.0) * r }
                 })
                 .sum();
             sum / val.n().max(1) as f32
@@ -1329,6 +1372,17 @@ fn train_inner(
             }
             (sy / sw.max(1e-12)) as f32
         }
+        Objective::Quantile => {
+            let q = params.quantile.clamp(0.01, 0.99);
+            let mut vals: Vec<f32> = data.y.iter().copied().filter(|v| !v.is_nan()).collect();
+            if vals.is_empty() {
+                0.0
+            } else {
+                vals.sort_by(f32::total_cmp);
+                let idx = ((vals.len() - 1) as f32 * q).round() as usize;
+                vals[idx]
+            }
+        }
     };
     let class_base: Vec<f32> = if objective == Objective::Multiclass {
         let mut counts = vec![0.0f64; n_classes];
@@ -1361,7 +1415,7 @@ fn train_inner(
     // начало каждой группы: подвыборка у LambdaRank — целыми группами (пары — внутри групп)
     let units: Vec<(usize, usize)> = match objective {
         Objective::LambdaRank => data.groups.iter().scan(0, |s, &len| { *s += len; Some((*s - len, *s)) }).collect(),
-        Objective::Logistic | Objective::Regression | Objective::Huber | Objective::Multiclass => (0..n).map(|i| (i, i + 1)).collect(),
+        Objective::Logistic | Objective::Regression | Objective::Huber | Objective::Quantile | Objective::Multiclass => (0..n).map(|i| (i, i + 1)).collect(),
     };
     let mut in_sample = vec![true; n];
     let use_goss = params.goss_top < 1.0 && params.goss_other > 0.0 && units.len() >= 16 && objective != Objective::Multiclass;
@@ -1505,6 +1559,15 @@ fn train_inner(
                         gh[i] = ((r / qs) * w, (1.0 / (q * qs)).max(1e-6) * w);
                     }
                 }
+                Objective::Quantile => {
+                    let q = params.quantile.clamp(0.01, 0.99);
+                    for i in 0..n {
+                        let w = if has_weights { options.weights[i] } else { 1.0 };
+                        let r = data.y[i] - pred[i];
+                        let grad = if r > 0.0 { -q } else if r < 0.0 { 1.0 - q } else { 0.0 };
+                        gh[i] = (grad * w, w.max(1e-6));
+                    }
+                }
                 Objective::Multiclass => unreachable!(),
             }
             rows.clear();
@@ -1632,7 +1695,7 @@ fn train_inner(
                     vp[i * n_classes + c] += t.predict(vdata.row(i));
                 }
             }
-            let loss = eval_loss(objective, vdata, vp, n_classes);
+            let loss = eval_loss(objective, vdata, vp, n_classes, params.quantile);
             if loss < best_loss - 1e-6 {
                 best_loss = loss;
                 best_iters = iter_idx + 1;

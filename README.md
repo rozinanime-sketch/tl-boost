@@ -6,11 +6,12 @@ Extracted from [tinyllm](https://github.com/rozinanime-sketch/tinyllm) as a stan
 
 ## Features
 
-* **Zero external dependencies:** builds in seconds on Linux, macOS, and Windows.
-* **Five objectives:**
+* **Zero external dependencies by default (`default = []`):** builds in seconds on Linux, macOS, and Windows; optional `--features rayon` enables work-stealing parallelism.
+* **Six objectives:**
   * `Objective::Logistic` (binary classification)
   * `Objective::Regression` (MSE / L2)
   * `Objective::Huber` (Pseudo-Huber loss, outlier-resistant)
+  * `Objective::Quantile` (Pinball / quantile loss with configurable `Params::quantile`, default `0.5`)
   * `Objective::Multiclass` (Softmax with Friedman $(K-1)/K$ hessian and class-prior logits)
   * `Objective::LambdaRank` (group-wise Learning-to-Rank optimizing $\Delta\text{NDCG}$, with precomputed `IDCG`/discount tables)
 * **Tree growth modes:** level-wise (`depth`), **leaf-wise** (`max_leaves`), and **symmetric / oblivious trees** (`symmetric: true`).
@@ -19,7 +20,7 @@ Extracted from [tinyllm](https://github.com/rozinanime-sketch/tinyllm) as a stan
 * **Sample weights & regularization:** `TrainOptions { weights, categorical }`, L2 (`lambda`), L1 (`alpha` soft-thresholding), `min_split_gain` ($\gamma$), `min_child_hessian`, `subsample`, `colsample`, **GOSS** (`goss_top`, `goss_other`), and **MVS** (`mvs: true`, `mvs_reg`).
 * **Python bindings (`py/`):** optional `PyO3` / `maturin` package (`pip install ./py`) keeping the core Rust crate 100% dependency-free.
 * **Early stopping:** `train_with_early_stopping` with validation dataset and `patience`.
-* **Deterministic multithreading:** `std::thread::scope` with fixed reduction order for bit-exact reproducibility by `seed`.
+* **Deterministic multithreading:** `std::thread::scope` with fixed reduction order for bit-exact reproducibility by `seed` (or optional `--features rayon`).
 * **Human-readable serialization:** `Model::save()` / `Model::load()`.
 
 ## Benchmark vs LightGBM / XGBoost / CatBoost

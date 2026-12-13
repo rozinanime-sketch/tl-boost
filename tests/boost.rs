@@ -331,3 +331,24 @@ fn leafwise_learns_xor_and_roundtrips() {
     let back = Model::load(&m.save()).unwrap();
     assert_eq!(back.probability(te.row(0)), m.probability(te.row(0)));
 }
+
+#[test]
+fn quantile_regression_orders_p10_and_p90() {
+    let mut r = Lcg(77);
+    let mut x = Vec::new();
+    let mut y = Vec::new();
+    for _ in 0..1000 {
+        let a = r.next();
+        let noise = r.next() - 0.5;
+        x.push(a);
+        y.push(2.0 * a + noise);
+    }
+    let ds = Dataset { x, d: 1, y, groups: Vec::new() };
+    let p10 = train(&ds, Objective::Quantile, &Params { trees: 80, depth: 3, quantile: 0.1, ..Params::default() }, &["x"]);
+    let p90 = train(&ds, Objective::Quantile, &Params { trees: 80, depth: 3, quantile: 0.9, ..Params::default() }, &["x"]);
+    let q10 = p10.predict(&[0.5]);
+    let q90 = p90.predict(&[0.5]);
+    assert!(q10 < 1.0 && q90 > 1.0 && q90 - q10 > 0.5, "q10={q10}, q90={q90}");
+    let back = Model::load(&p10.save()).unwrap();
+    assert_eq!(back.predict(&[0.5]), q10);
+}

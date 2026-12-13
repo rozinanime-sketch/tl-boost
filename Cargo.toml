@@ -8,4 +8,9 @@ repository = "https://github.com/rozinanime-sketch/tl-boost"
 keywords = ["gbdt", "gradient-boosting", "lambdarank", "machine-learning", "ranking"]
 categories = ["algorithms", "science"]
 
+[features]
+default = []
+rayon = ["dep:rayon"]
+
 [dependencies]
+rayon = { version = "1.10", optional = true }

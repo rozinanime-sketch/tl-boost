@@ -47,6 +47,7 @@ fn parse_objective(s: &str) -> PyResult<Objective> {
         "logistic" | "binary" => Ok(Objective::Logistic),
         "regression" | "l2" | "mse" => Ok(Objective::Regression),
         "huber" => Ok(Objective::Huber),
+        "quantile" | "pinball" => Ok(Objective::Quantile),
         "lambdarank" | "rank" => Ok(Objective::LambdaRank),
         "multiclass" | "softmax" => Ok(Objective::Multiclass),
         other => Err(PyValueError::new_err(format!("unknown objective: {other}"))),
@@ -79,6 +80,7 @@ impl TLBooster {
         goss_top = 1.0,
         goss_other = 1.0,
         max_leaves = 0,
+        quantile = 0.5,
         seed = 1
     ))]
     #[allow(clippy::too_many_arguments)]
@@ -97,6 +99,7 @@ impl TLBooster {
         goss_top: f32,
         goss_other: f32,
         max_leaves: usize,
+        quantile: f32,
         seed: u64,
     ) -> PyResult<Self> {
         let obj = parse_objective(objective)?;
@@ -114,6 +117,7 @@ impl TLBooster {
             goss_top,
             goss_other,
             max_leaves,
+            quantile,
             seed,
             ..Params::default()
         };
