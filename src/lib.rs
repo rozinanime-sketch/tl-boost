@@ -1492,6 +1492,88 @@ impl EfbPlan {
     }
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn partition_node(
+    pool: &ThreadPool,
+    rows: &mut [u32],
+    spare: &mut [u32],
+    col: &[u8],
+    nan_bin: usize,
+    bin: usize,
+    cat_mask: u128,
+    default_left: bool,
+) -> usize {
+    let len = rows.len();
+    if len < 16384 {
+        let (mut m, mut k) = (0, 0);
+        for t in 0..len {
+            let i = rows[t];
+            let cb = col[i as usize] as usize;
+            let go_left = if cb == nan_bin {
+                default_left
+            } else if cat_mask != 0 {
+                ((cat_mask >> (cb as u32)) & 1) != 0
+            } else {
+                cb <= bin
+            };
+            if go_left {
+                rows[m] = i;
+                m += 1;
+            } else {
+                spare[k] = i;
+                k += 1;
+            }
+        }
+        rows[m..len].copy_from_slice(&spare[..k]);
+        return m;
+    }
+
+    let t = threads().min(len / 8192).max(1);
+    let chunk = len.div_ceil(t);
+    let parts: Vec<std::sync::Mutex<(Vec<u32>, Vec<u32>)>> =
+        (0..t).map(|_| std::sync::Mutex::new((Vec::new(), Vec::new()))).collect();
+    pool.run(t, &|wid| {
+        let start = wid * chunk;
+        let end = ((wid + 1) * chunk).min(len);
+        if start >= end {
+            return;
+        }
+        let mut lvec = Vec::with_capacity((end - start) / 2 + 16);
+        let mut rvec = Vec::with_capacity((end - start) / 2 + 16);
+        for &i in &rows[start..end] {
+            let cb = col[i as usize] as usize;
+            let go_left = if cb == nan_bin {
+                default_left
+            } else if cat_mask != 0 {
+                ((cat_mask >> (cb as u32)) & 1) != 0
+            } else {
+                cb <= bin
+            };
+            if go_left {
+                lvec.push(i);
+            } else {
+                rvec.push(i);
+            }
+        }
+        *parts[wid].lock().unwrap() = (lvec, rvec);
+    });
+    let mut m = 0usize;
+    let mut r_off = 0usize;
+    for slot in &parts {
+        let (lvec, _) = &*slot.lock().unwrap();
+        rows[m..m + lvec.len()].copy_from_slice(lvec);
+        m += lvec.len();
+    }
+    for slot in &parts {
+        let (_, rvec) = &*slot.lock().unwrap();
+        spare[r_off..r_off + rvec.len()].copy_from_slice(rvec);
+        r_off += rvec.len();
+    }
+    rows[m..len].copy_from_slice(&spare[..r_off]);
+    m
+}
+
 /// Одно дерево по уровням: у каждого узла — свой отрезок общего списка строк и гистограмма
 /// (g, h) по корзинам. Гистограмму строим только меньшему ребёнку, у большего она — родитель
 /// минус меньший. Значение листа сразу прибавляется к `pred` его строк.
@@ -1534,26 +1616,7 @@ fn grow(
             // устойчивое разбиение отрезка: левые — в начало rows, правые — через spare
             let col = &c.x_col[f * n..(f + 1) * n];
             let nan_bin = c.orig_n_bins[f] - 1;
-            let (mut m, mut k) = (a, 0);
-            for t in a..b {
-                let i = rows[t];
-                let cb = col[i as usize] as usize;
-                let go_left = if cb == nan_bin {
-                    default_left
-                } else if cat_mask != 0 {
-                    ((cat_mask >> (cb as u32)) & 1) != 0
-                } else {
-                    cb <= bin
-                };
-                if go_left {
-                    rows[m] = i;
-                    m += 1;
-                } else {
-                    spare[k] = i;
-                    k += 1;
-                }
-            }
-            rows[m..b].copy_from_slice(&spare[..k]);
+            let m = a + partition_node(pool, &mut rows[a..b], spare, col, nan_bin, bin, cat_mask, default_left);
             // суммы детей — из гистограммы родителя по признаку разбиения
             let (gl, hl) = if let Some((col_idx, Some(item_idx))) = c.efb.map(|e| e.feat_to_col[f]) {
                 let EfbCol::Bundle(ref items) = c.efb.unwrap().cols[col_idx] else { unreachable!() };
