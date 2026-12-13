@@ -6,6 +6,7 @@ fn parse_objective(s: &str) -> PyResult<Objective> {
     match s.to_ascii_lowercase().as_str() {
         "logistic" | "binary" => Ok(Objective::Logistic),
         "regression" | "l2" | "mse" => Ok(Objective::Regression),
+        "huber" => Ok(Objective::Huber),
         "lambdarank" | "rank" => Ok(Objective::LambdaRank),
         "multiclass" | "softmax" => Ok(Objective::Multiclass),
         other => Err(PyValueError::new_err(format!("unknown objective: {other}"))),
@@ -71,6 +72,7 @@ impl TLBooster {
             goss_top,
             goss_other,
             seed,
+            ..Params::default()
         };
         Ok(TLBooster {
             objective: obj,
