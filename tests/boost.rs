@@ -300,3 +300,19 @@ fn huber_regression_resists_outliers() {
     let mae: f32 = (0..te.n()).map(|i| (mh.predict(te.row(i)) - te.y[i]).abs()).sum::<f32>() / te.n() as f32;
     assert!(mae < 0.25, "huber mae {mae}");
 }
+
+#[test]
+fn mvs_sampling() {
+    let (tr, te) = (xor(2000, 10), xor(500, 11));
+    let p = Params { trees: 80, depth: 3, mvs: true, subsample: 0.4, seed: 7, ..Params::default() };
+    let m = train(&tr, Objective::Logistic, &p, &["a", "b", "noise"]);
+    let acc = (0..te.n()).filter(|&i| (m.probability(te.row(i)) > 0.5) == (te.y[i] > 0.5)).count() as f32 / te.n() as f32;
+    assert!(acc > 0.92, "mvs accuracy {acc}");
+
+    let (rtr, rte) = (ranking(400, 12), ranking(200, 13));
+    let rp = Params { trees: 100, depth: 4, mvs: true, subsample: 0.4, seed: 8, ..Params::default() };
+    let rm = train(&rtr, Objective::LambdaRank, &rp, &["a", "b", "noise"]);
+    let scores: Vec<f32> = (0..rte.n()).map(|i| rm.predict(rte.row(i))).collect();
+    let ndcg = ndcg_at(&scores, &rte.y, &rte.groups, 1);
+    assert!(ndcg > 0.8, "mvs ndcg {ndcg}");
+}

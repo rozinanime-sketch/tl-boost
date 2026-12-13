@@ -87,6 +87,11 @@ pub struct Params {
     /// Симметричные деревья (Oblivious Trees, как в CatBoost): один сплит на весь уровень,
     /// branchless инференс по булевой битовой маске.
     pub symmetric: bool,
+    /// MVS (Minimal Variance Sampling): при `subsample < 1.0` сэмплирует строки с вероятностью
+    /// пропорциональной `sqrt(g^2 + mvs_reg * h^2)` и весом `1 / p` (теоретически минимальная дисперсия).
+    pub mvs: bool,
+    /// Коэффициент регуляризации μ при гессиане в MVS (`sqrt(g^2 + μ * h^2)`).
+    pub mvs_reg: f32,
     /// Затравка для выбора строк и признаков.
     pub seed: u64,
 }
@@ -108,6 +113,8 @@ impl Default for Params {
             goss_other: 1.0,
             huber_delta: 1.0,
             symmetric: false,
+            mvs: false,
+            mvs_reg: 0.1,
             seed: 1,
         }
     }
@@ -975,6 +982,7 @@ fn train_inner(
     };
     let mut in_sample = vec![true; n];
     let use_goss = params.goss_top < 1.0 && params.goss_other > 0.0 && units.len() >= 16 && objective != Objective::Multiclass;
+    let use_mvs = !use_goss && params.mvs && params.subsample < 1.0 && units.len() >= 16 && objective != Objective::Multiclass;
     let mut unit_order: Vec<usize> = (0..units.len()).collect();
     let mut unit_scores: Vec<f32> = vec![0.0; units.len()];
     let rank_tables = (objective == Objective::LambdaRank).then(|| RankTables::new(&data.y, &data.groups));
@@ -1127,6 +1135,56 @@ fn train_inner(
                         rows.extend(a as u32..b as u32);
                     }
                 }
+            } else if use_mvs {
+                in_sample.fill(false);
+                let target = (units.len() as f32 * params.subsample).clamp(1.0, units.len() as f32 - 1.0);
+                let mu = params.mvs_reg.max(0.0);
+                let mut sum_s = 0.0f32;
+                let mut max_s = 0.0f32;
+                for (u, &(a, b)) in units.iter().enumerate() {
+                    let s: f32 = g[a..b].iter().zip(&h[a..b]).map(|(&gv, &hv)| (gv * gv + mu * hv * hv).sqrt()).sum();
+                    unit_scores[u] = s;
+                    sum_s += s;
+                    max_s = max_s.max(s);
+                }
+                if max_s <= 1e-12 {
+                    for &(a, b) in &units {
+                        if rng.next() < params.subsample {
+                            in_sample[a..b].fill(true);
+                            rows.extend(a as u32..b as u32);
+                        }
+                    }
+                } else {
+                    let tau = if sum_s / max_s >= target {
+                        sum_s / target
+                    } else {
+                        let (mut lo, mut hi) = (0.0f32, max_s);
+                        for _ in 0..20 {
+                            let mid = 0.5 * (lo + hi);
+                            let exp: f32 = unit_scores.iter().map(|&s| (s / mid).min(1.0)).sum();
+                            if exp > target { lo = mid; } else { hi = mid; }
+                        }
+                        hi.max(1e-12)
+                    };
+                    for (u, &(a, b)) in units.iter().enumerate() {
+                        let s = unit_scores[u];
+                        if s >= tau {
+                            in_sample[a..b].fill(true);
+                            rows.extend(a as u32..b as u32);
+                        } else {
+                            let p = (s / tau).max(1e-4);
+                            if rng.next() < p {
+                                let w = 1.0 / p;
+                                in_sample[a..b].fill(true);
+                                for i in a..b {
+                                    g[i] *= w;
+                                    h[i] *= w;
+                                }
+                                rows.extend(a as u32..b as u32);
+                            }
+                        }
+                    }
+                }
             } else if params.subsample < 1.0 {
                 for &(a, b) in &units {
                     let take = rng.next() < params.subsample;
@@ -1145,7 +1203,7 @@ fn train_inner(
                 grow(&pool, &hscratch, &cols, &gq, &hq, inv_g, inv_h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut pred)
             };
             // строки вне подвыборки — обычным проходом по дереву (для больших данных — параллельно)
-            if use_goss || params.subsample < 1.0 {
+            if use_goss || use_mvs || params.subsample < 1.0 {
                 if n >= 8192 {
                     let t = threads();
                     let chunk = n.div_ceil(t);
