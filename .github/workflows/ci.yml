@@ -40,7 +40,7 @@ jobs:
       - name: Install and smoke-test tl_boost
         shell: bash
         run: |
-          python -m pip install dist/*.whl
+          python -m pip install py/dist/*.whl
           python -c "import tl_boost; m = tl_boost.TLBooster(trees=20, min_child_hessian=0.1); m.fit([[0.1, 0.2], [0.9, 0.8], [0.2, 0.9], [0.8, 0.1]], [0.0, 1.0, 1.0, 0.0]); print(m.predict_proba([[0.85, 0.15]]))"
       - uses: actions/upload-artifact@v4
         with:

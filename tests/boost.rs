@@ -448,3 +448,96 @@ fn efb_categorical_mvs_nan_combination() {
         assert!((batch[i] - single).abs() < 1e-5);
     }
 }
+
+#[test]
+fn concurrent_predict_batch_on_shared_model() {
+    let ds = xor(1000, 55);
+    let m = std::sync::Arc::new(train(&ds, Objective::Logistic, &Params { trees: 80, depth: 4, ..Params::default() }, &["a", "b", "c"]));
+    let te = xor(400, 56);
+    let expected: Vec<f32> = (0..te.n()).map(|i| m.predict(te.row(i))).collect();
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            let m = std::sync::Arc::clone(&m);
+            let x = &te.x;
+            let expected = &expected;
+            s.spawn(move || {
+                let got = m.predict_batch(x, te.d);
+                assert_eq!(got.len(), expected.len());
+                for (a, b) in got.iter().zip(expected.iter()) {
+                    assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn model_load_rejects_corrupted_trees() {
+    let base_hdr = "tl-boost 1\nobjective regression\nfeatures a\tb\ngain 1.0 0.5\nbase 0.0\n";
+    // Выход за границы дочернего узла
+    assert!(Model::load(&format!("{base_hdr}tree S0,0.5,1,9 L1.0\n")).is_err());
+    // Выход за границы признака
+    assert!(Model::load(&format!("{base_hdr}tree S5,0.5,1,2 L1.0 L2.0\n")).is_err());
+    // Выход за границы cat_mask
+    assert!(Model::load(&format!("{base_hdr}tree S0,0.5,1,2 L1.0 L2.0\n")).is_ok());
+    assert!(Model::load("tl-boost 1\nobjective regression\nfeatures a\tb\ngain 1.0 0.5\nbase 0.0\ntree C0,3,1,2,1 L1.0 L2.0\n").is_ok());
+    // Цикл в дереве (0 -> 1 -> 2 -> 1)
+    assert!(Model::load(&format!("{base_hdr}tree S0,0.5,1,3 S1,0.5,2,3 S0,0.5,1,3 L1.0\n")).is_err());
+    // Неверное число листьев в symmetric tree
+    assert!(Model::load(&format!("{base_hdr}sym S0,0.5,1 | 1.0\n")).is_err());
+}
+
+#[test]
+fn weighted_quantile_uses_sample_weights() {
+    let ds = Dataset {
+        x: vec![0.0, 0.0, 0.0, 1.0],
+        d: 1,
+        y: vec![0.0, 0.0, 0.0, 100.0],
+        groups: Vec::new(),
+    };
+    let unweighted = train(&ds, Objective::Quantile, &Params { trees: 1, depth: 1, quantile: 0.5, min_child_hessian: 100.0, ..Params::default() }, &["x"]);
+    let opts = tl_boost::TrainOptions { weights: &[1.0, 1.0, 1.0, 10.0], categorical: &[] };
+    let weighted = tl_boost::train_with_options(
+        &ds,
+        Objective::Quantile,
+        &Params { trees: 1, depth: 1, quantile: 0.5, min_child_hessian: 100.0, ..Params::default() },
+        &["x"],
+        opts,
+    );
+    assert!(unweighted.predict(&[0.0]) < 1.0);
+    assert!(weighted.predict(&[0.0]) > 50.0);
+}
+
+#[test]
+fn huber_early_stopping_and_feature_importance_truncation() {
+    let mut r = Lcg(333);
+    let make = |n: usize, r: &mut Lcg| {
+        let mut x = Vec::with_capacity(n * 2);
+        let mut y = Vec::with_capacity(n);
+        for i in 0..n {
+            let a = r.next() * 10.0;
+            let b = r.next();
+            x.extend_from_slice(&[a, b]);
+            y.push(if i % 25 == 0 { 200.0 } else { 3.0 * a });
+        }
+        Dataset { x, d: 2, y, groups: Vec::new() }
+    };
+    let tr = make(400, &mut r);
+    let val = make(150, &mut r);
+    let p = Params { trees: 120, depth: 3, huber_delta: 5.0, ..Params::default() };
+    let m = tl_boost::train_with_early_stopping(&tr, &val, Objective::Huber, &p, &["sig", "noise"], 10);
+    let used_trees = m.n_trees();
+    assert!(used_trees > 0 && used_trees <= 120);
+    // Важность признаков после truncate должна точно совпадать с моделью, обученной ровно на used_trees.
+    let m_exact = train(&tr, Objective::Huber, &Params { trees: used_trees, ..p }, &["sig", "noise"]);
+    assert_eq!(m.importance(), m_exact.importance());
+}
+
+#[test]
+fn deterministic_training_on_large_dataset() {
+    let ds = xor(12_000, 777);
+    let p = Params { trees: 25, depth: 5, seed: 42, ..Params::default() };
+    let m1 = train(&ds, Objective::Logistic, &p, &["a", "b", "c"]);
+    let m2 = train(&ds, Objective::Logistic, &p, &["a", "b", "c"]);
+    assert_eq!(m1.save(), m2.save());
+}

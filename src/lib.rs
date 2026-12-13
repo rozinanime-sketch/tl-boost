@@ -737,7 +737,7 @@ impl Model {
             1
         };
         let feature_names: Vec<String> = field("features")?.split('\t').filter(|s| !s.is_empty()).map(String::from).collect();
-        let gain = field("gain")?.split_whitespace().map(|g| g.parse().map_err(|_| "bad gain")).collect::<Result<_, _>>()?;
+        let gain: Vec<f64> = field("gain")?.split_whitespace().map(|g| g.parse().map_err(|_| "bad gain")).collect::<Result<_, _>>()?;
         let base = field("base")?.parse().map_err(|_| "bad base")?;
         let mut class_base = Vec::new();
         let bad = |l: &str| format!("bad node in {l}");
@@ -823,6 +823,76 @@ impl Model {
             }
             trees.push(Tree::Standard { nodes, cat_masks });
         }
+        let n_features = feature_names.len();
+        if n_features == 0 {
+            return Err("model has no features".into());
+        }
+        if gain.len() != n_features {
+            return Err("gain length does not match features".into());
+        }
+        if objective == Objective::Multiclass {
+            if n_classes < 2 {
+                return Err("multiclass model requires classes >= 2".into());
+            }
+            if class_base.len() != n_classes {
+                return Err("class_base length does not match classes".into());
+            }
+            if !trees.len().is_multiple_of(n_classes) {
+                return Err("multiclass tree count must be a multiple of classes".into());
+            }
+        }
+        for tree in &trees {
+            match tree {
+                Tree::Symmetric { levels, leaves } => {
+                    if levels.len() > 20 || leaves.len() != (1usize << levels.len()) {
+                        return Err("invalid symmetric tree depth/leaves".into());
+                    }
+                    if levels.iter().any(|lv| lv.feature >= n_features) {
+                        return Err("symmetric tree feature index out of bounds".into());
+                    }
+                }
+                Tree::Standard { nodes, cat_masks } => {
+                    if nodes.is_empty() {
+                        return Err("empty standard tree".into());
+                    }
+                    for n in nodes {
+                        if n.left != 0 {
+                            if (n.left as usize) >= nodes.len() || (n.right as usize) >= nodes.len() {
+                                return Err("tree child index out of bounds".into());
+                            }
+                            if n.feature_idx() >= n_features {
+                                return Err("tree feature index out of bounds".into());
+                            }
+                            if n.is_cat() && n.cat_idx() >= cat_masks.len() {
+                                return Err("tree cat_mask index out of bounds".into());
+                            }
+                        }
+                    }
+                    // Проверка отсутствия циклов от корня `0` (DFS со статусами 0=unvisited, 1=visiting, 2=done).
+                    let mut state = vec![0u8; nodes.len()];
+                    let mut stack: Vec<(usize, bool)> = vec![(0, false)];
+                    while let Some((u, exiting)) = stack.pop() {
+                        if exiting {
+                            state[u] = 2;
+                            continue;
+                        }
+                        if state[u] == 1 {
+                            return Err("cycle detected in tree".into());
+                        }
+                        if state[u] == 2 {
+                            continue;
+                        }
+                        state[u] = 1;
+                        stack.push((u, true));
+                        let n = nodes[u];
+                        if n.left != 0 {
+                            stack.push((n.left as usize, false));
+                            stack.push((n.right as usize, false));
+                        }
+                    }
+                }
+            }
+        }
         Ok(Model {
             objective,
             feature_names,
@@ -868,11 +938,13 @@ struct PoolState {
     used: usize,
     stop: bool,
     job: Option<&'static (dyn Fn(usize) + Sync)>,
+    panic_payload: Option<Box<dyn std::any::Any + Send>>,
 }
 
-/// Постоянный пул потоков на время одного `train()`, чтобы не создавать OS-потоки на каждом узле.
+/// Постоянный пул потоков на время одного `train()` или `predict_batch()`, чтобы не создавать OS-потоки на каждом узле.
 #[cfg(not(feature = "rayon"))]
 struct ThreadPool {
+    run_lock: std::sync::Mutex<()>,
     shared: std::sync::Arc<(std::sync::Mutex<PoolState>, std::sync::Condvar, std::sync::Condvar)>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
@@ -880,7 +952,7 @@ struct ThreadPool {
 #[cfg(not(feature = "rayon"))]
 impl ThreadPool {
     fn new(n_threads: usize) -> Self {
-        let state = PoolState { gen: 0, active: 0, used: 0, stop: false, job: None };
+        let state = PoolState { gen: 0, active: 0, used: 0, stop: false, job: None, panic_payload: None };
         let shared = std::sync::Arc::new((
             std::sync::Mutex::new(state),
             std::sync::Condvar::new(),
@@ -895,9 +967,9 @@ impl ThreadPool {
                 let mut seen_gen = 0usize;
                 loop {
                     let func = {
-                        let mut st = lock.lock().unwrap();
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                         while !st.stop && st.gen == seen_gen {
-                            st = cv_work.wait(st).unwrap();
+                            st = cv_work.wait(st).unwrap_or_else(|e| e.into_inner());
                         }
                         if st.stop {
                             return;
@@ -906,8 +978,13 @@ impl ThreadPool {
                         if wid < st.used { st.job } else { None }
                     };
                     if let Some(f) = func {
-                        f(wid);
-                        let mut st = lock.lock().unwrap();
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(wid)));
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Err(payload) = res {
+                            if st.panic_payload.is_none() {
+                                st.panic_payload = Some(payload);
+                            }
+                        }
                         st.active -= 1;
                         if st.active == 0 {
                             cv_done.notify_one();
@@ -916,34 +993,61 @@ impl ThreadPool {
                 }
             }));
         }
-        ThreadPool { shared, workers }
+        ThreadPool { run_lock: std::sync::Mutex::new(()), shared, workers }
     }
 
     fn run<F: Fn(usize) + Sync>(&self, n_threads: usize, f: &F) {
+        let _run_guard = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
         let used = n_threads.min(self.workers.len() + 1).max(1);
         if used <= 1 {
             f(0);
             return;
         }
         let dyn_f: &(dyn Fn(usize) + Sync) = f;
-        // SAFETY: главный поток ждёт завершения всех воркеров (`st.active == 0`) и обнуляет `st.job`
-        // до выхода из `run`, поэтому ссылка `dyn_f` гарантированно валидна всё время работы воркеров.
+        // SAFETY: `RunGuard` гарантирует ожидание завершения всех воркеров (`st.active == 0`) и сброс `st.job`
+        // до выхода из `run` даже при панике в `f(0)` или в любом воркере.
         let static_f: &'static (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute(dyn_f) };
         let (lock, cv_work, cv_done) = &*self.shared;
         {
-            let mut st = lock.lock().unwrap();
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             st.job = Some(static_f);
             st.used = used;
             st.active = used - 1;
+            st.panic_payload = None;
             st.gen += 1;
             cv_work.notify_all();
         }
-        f(0);
-        let mut st = lock.lock().unwrap();
-        while st.active > 0 {
-            st = cv_done.wait(st).unwrap();
+        struct RunGuard<'a> {
+            shared: &'a (std::sync::Mutex<PoolState>, std::sync::Condvar, std::sync::Condvar),
+            done: bool,
         }
-        st.job = None;
+        impl Drop for RunGuard<'_> {
+            fn drop(&mut self) {
+                if !self.done {
+                    let (lock, _, cv_done) = self.shared;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while st.active > 0 {
+                        st = cv_done.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                    st.job = None;
+                    st.panic_payload = None;
+                }
+            }
+        }
+        let mut guard = RunGuard { shared: &self.shared, done: false };
+        f(0);
+        let worker_panic = {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while st.active > 0 {
+                st = cv_done.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            st.job = None;
+            st.panic_payload.take()
+        };
+        guard.done = true;
+        if let Some(payload) = worker_panic {
+            std::panic::resume_unwind(payload);
+        }
     }
 }
 
@@ -952,7 +1056,7 @@ impl Drop for ThreadPool {
     fn drop(&mut self) {
         let (lock, cv_work, _) = &*self.shared;
         {
-            let mut st = lock.lock().unwrap();
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             st.stop = true;
             cv_work.notify_all();
         }
@@ -1201,7 +1305,7 @@ pub fn train_with_early_stopping(
     train_inner(data, Some(val), objective, params, feature_names, patience.max(1), TrainOptions::default())
 }
 
-fn eval_loss(objective: Objective, val: &Dataset, pred: &[f32], n_classes: usize, quantile: f32) -> f32 {
+fn eval_loss(objective: Objective, val: &Dataset, pred: &[f32], n_classes: usize, huber_delta: f32, quantile: f32) -> f32 {
     match objective {
         Objective::Logistic => {
             let eps = 1e-7f32;
@@ -1221,13 +1325,14 @@ fn eval_loss(objective: Objective, val: &Dataset, pred: &[f32], n_classes: usize
             sum / val.n().max(1) as f32
         }
         Objective::Huber => {
+            let d = huber_delta.max(1e-6);
             let sum: f32 = val
                 .y
                 .iter()
                 .zip(pred.iter())
                 .map(|(&y, &p)| {
                     let r = p - y;
-                    (1.0 + r * r).sqrt() - 1.0
+                    d * d * ((1.0 + (r / d).powi(2)).sqrt() - 1.0)
                 })
                 .sum();
             sum / val.n().max(1) as f32
@@ -1448,13 +1553,31 @@ fn train_inner(
         }
         Objective::Quantile => {
             let q = params.quantile.clamp(0.01, 0.99);
-            let mut vals: Vec<f32> = data.y.iter().copied().filter(|v| !v.is_nan()).collect();
+            let mut vals: Vec<(f32, f64)> = (0..n)
+                .filter(|&i| !data.y[i].is_nan())
+                .map(|i| (data.y[i], if has_weights { options.weights[i].max(0.0) as f64 } else { 1.0 }))
+                .collect();
             if vals.is_empty() {
                 0.0
             } else {
-                vals.sort_by(f32::total_cmp);
-                let idx = ((vals.len() - 1) as f32 * q).round() as usize;
-                vals[idx]
+                vals.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let total_w: f64 = vals.iter().map(|x| x.1).sum();
+                if total_w <= 0.0 {
+                    let idx = ((vals.len() - 1) as f32 * q).round() as usize;
+                    vals[idx].0
+                } else {
+                    let target = q as f64 * total_w;
+                    let mut cum = 0.0f64;
+                    let mut out = vals.last().unwrap().0;
+                    for &(yv, w) in &vals {
+                        cum += w;
+                        if cum >= target {
+                            out = yv;
+                            break;
+                        }
+                    }
+                    out
+                }
             }
         }
     };
@@ -1509,6 +1632,7 @@ fn train_inner(
     });
     let mut best_loss = f32::INFINITY;
     let mut best_iters = 0usize;
+    let mut best_gain = vec![0.0f64; d];
     let mut stale = 0usize;
 
     let mut rows: Vec<u32> = Vec::with_capacity(n);
@@ -1769,15 +1893,19 @@ fn train_inner(
                     vp[i * n_classes + c] += t.predict(vdata.row(i));
                 }
             }
-            let loss = eval_loss(objective, vdata, vp, n_classes, params.quantile);
+            let loss = eval_loss(objective, vdata, vp, n_classes, params.huber_delta, params.quantile);
             if loss < best_loss - 1e-6 {
                 best_loss = loss;
                 best_iters = iter_idx + 1;
+                best_gain.copy_from_slice(&gain_by_feature);
                 stale = 0;
             } else {
                 stale += 1;
                 if stale >= patience {
                     trees.truncate(best_iters.max(1) * n_classes);
+                    if best_iters > 0 {
+                        gain_by_feature.copy_from_slice(&best_gain);
+                    }
                     break;
                 }
             }
@@ -1785,6 +1913,7 @@ fn train_inner(
     }
     if val.is_some() && best_iters > 0 && trees.len() > best_iters * n_classes {
         trees.truncate(best_iters * n_classes);
+        gain_by_feature.copy_from_slice(&best_gain);
     }
     let pool_cell = std::sync::OnceLock::new();
     let _ = pool_cell.set(pool);
@@ -1986,37 +2115,28 @@ fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, gh: &[(f32,
             })
             .collect();
     }
-    let piece = (total / (t * 4)).max(1024);
+    let piece = (total / t).max(1024);
     let tasks: Vec<(usize, &[u32])> =
         jobs.iter().enumerate().flat_map(|(k, j)| j.chunks(piece).map(move |p| (k, p))).collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let used_flags: Vec<std::sync::atomic::AtomicBool> =
-        (0..t).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
-    pool.run(t, &|wid| {
+    let nt = tasks.len();
+    let used = t.min(nt);
+    pool.run(used, &|wid| {
+        let k0 = wid * nt / used;
+        let k1 = (wid + 1) * nt / used;
         let mut local = scratch.per_thread[wid].lock().unwrap();
-        let mut init = false;
-        loop {
-            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let Some(&(job, rows)) = tasks.get(k) else { break };
-            if !init {
-                while local.len() < jobs.len() {
-                    local.push(vec![(0.0, 0.0); scratch.bins_total]);
-                }
-                for hbuf in local.iter_mut().take(jobs.len()) {
-                    hbuf.fill((0.0, 0.0));
-                }
-                used_flags[wid].store(true, std::sync::atomic::Ordering::Relaxed);
-                init = true;
-            }
+        while local.len() < jobs.len() {
+            local.push(vec![(0.0, 0.0); scratch.bins_total]);
+        }
+        for hbuf in local.iter_mut().take(jobs.len()) {
+            hbuf.fill((0.0, 0.0));
+        }
+        for &(job, rows) in &tasks[k0..k1] {
             histogram_into(c.x_bin, c.d, c.bins, gh, rows, &mut local[job]);
         }
     });
     let mut out: Vec<Hist> = (0..jobs.len()).map(|_| scratch.take(true)).collect();
-    for (wid, flag) in used_flags.iter().enumerate() {
-        if !flag.load(std::sync::atomic::Ordering::Relaxed) {
-            continue;
-        }
-        let local = scratch.per_thread[wid].lock().unwrap();
+    for slot in scratch.per_thread.iter().take(used) {
+        let local = slot.lock().unwrap();
         for (dst, src) in out.iter_mut().zip(local.iter().take(jobs.len())) {
             for (o, v) in dst.iter_mut().zip(src.iter()) {
                 o.0 += v.0;
@@ -2977,5 +3097,40 @@ mod tests {
         assert_eq!(bin_of(&[1.5, 2.5], 2.0), 1);
         assert_eq!(bin_of(&[1.5, 2.5], 9.0), 2);
         assert!(bin_edges(&mut vec![5.0; 10], 64).is_empty());
+    }
+
+    #[cfg(not(feature = "rayon"))]
+    #[test]
+    fn thread_pool_panic_propagates_and_recovers() {
+        let pool = ThreadPool::new(4);
+        // Паника в воркере пробрасывается вызывающему и не вешает пул.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.run(4, &|wid| {
+                if wid == 2 {
+                    panic!("worker boom");
+                }
+            });
+        }));
+        assert!(res.is_err());
+
+        // Паника в главном потоке дожидается воркеров и не оставляет висячих ссылок.
+        let done = std::sync::atomic::AtomicUsize::new(0);
+        let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.run(4, &|wid| {
+                if wid == 0 {
+                    panic!("main boom");
+                }
+                done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+        }));
+        assert!(res2.is_err());
+        assert_eq!(done.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // Пул остаётся полностью работоспособным после паники.
+        let sum = std::sync::atomic::AtomicUsize::new(0);
+        pool.run(4, &|wid| {
+            sum.fetch_add(wid + 1, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert_eq!(sum.load(std::sync::atomic::Ordering::SeqCst), 10);
     }
 }
