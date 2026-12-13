@@ -7,13 +7,15 @@ Extracted from [tinyllm](https://github.com/rozinanime-sketch/tinyllm) as a stan
 ## Features
 
 * **Zero external dependencies:** builds in seconds on Linux, macOS, and Windows.
-* **Three objectives:**
+* **Four objectives:**
   * `Objective::Logistic` (binary classification)
   * `Objective::Regression` (MSE / L2)
+  * `Objective::Multiclass` (Softmax)
   * `Objective::LambdaRank` (group-wise Learning-to-Rank optimizing $\Delta\text{NDCG}$, with precomputed `IDCG`/discount tables)
-* **Histogram binning + LightGBM-style subtraction:** builds histograms only for the smaller child node (`parent - smaller_child`).
-* **Missing value (`NaN`) support:** learns optimal `default_left` direction per split.
-* **Regularization & sampling:** L2 (`lambda`), L1 (`alpha` soft-thresholding), `min_split_gain` ($\gamma$), `min_child_hessian`, `subsample`, `colsample`, and **GOSS** (`goss_top`, `goss_other`).
+* **Histogram binning + LightGBM-style subtraction:** builds histograms only for the smaller child node (`parent - smaller_child`) with reusable scratch arena.
+* **Missing value (`NaN`) & categorical features:** learns optimal `default_left` direction and optimal subset splits (`g / (h + λ)` ordering) per split.
+* **Sample weights & regularization:** `TrainOptions { weights, categorical }`, L2 (`lambda`), L1 (`alpha` soft-thresholding), `min_split_gain` ($\gamma$), `min_child_hessian`, `subsample`, `colsample`, and **GOSS** (`goss_top`, `goss_other`).
+* **Python bindings (`py/`):** optional `PyO3` / `maturin` package (`pip install ./py`) keeping the core Rust crate 100% dependency-free.
 * **Early stopping:** `train_with_early_stopping` with validation dataset and `patience`.
 * **Deterministic multithreading:** `std::thread::scope` with fixed reduction order for bit-exact reproducibility by `seed`.
 * **Human-readable serialization:** `Model::save()` / `Model::load()`.

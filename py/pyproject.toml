@@ -1,0 +1,18 @@
+[build-system]
+requires = ["maturin>=1.5,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "tl-boost"
+version = "0.1.0"
+description = "Zero-dependency pure-Rust Gradient Boosted Decision Trees (Logistic, Regression, Multiclass, LambdaRank, GOSS)"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+]
+
+[tool.maturin]
+module-name = "tl_boost"
+features = ["pyo3/extension-module"]

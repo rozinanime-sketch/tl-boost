@@ -30,6 +30,14 @@ pub enum Objective {
     Logistic,
     LambdaRank,
     Regression,
+    Multiclass,
+}
+
+/// Дополнительные опции обучения: веса примеров и список категориальных признаков.
+#[derive(Clone, Copy, Default)]
+pub struct TrainOptions<'a> {
+    pub weights: &'a [f32],
+    pub categorical: &'a [bool],
 }
 
 /// Обучающие данные: `x` — n строк по `d` признаков подряд, `y` — метки,
@@ -99,8 +107,9 @@ impl Default for Params {
 
 #[derive(Clone, Debug)]
 enum Node {
-    /// x[feature] <= threshold (или NaN при default_left) → left, иначе right.
-    Split { feature: usize, threshold: f32, left: usize, right: usize, default_left: bool },
+    /// Если `cat_mask != 0`: категориальный сплит ((cat_mask >> (v as u32)) & 1 != 0 → left).
+    /// Иначе: числовой x[feature] <= threshold (или NaN при default_left) → left, иначе right.
+    Split { feature: usize, threshold: f32, cat_mask: u128, left: usize, right: usize, default_left: bool },
     Leaf(f32),
 }
 
@@ -115,9 +124,20 @@ impl Tree {
         loop {
             match self.nodes[i] {
                 Node::Leaf(v) => return v,
-                Node::Split { feature, threshold, left, right, default_left } => {
+                Node::Split { feature, threshold, cat_mask, left, right, default_left } => {
                     let v = row[feature];
-                    let go_left = if v.is_nan() { default_left } else { v <= threshold };
+                    let go_left = if v.is_nan() {
+                        default_left
+                    } else if cat_mask != 0 {
+                        let c = v as i64;
+                        if (0..128).contains(&c) {
+                            ((cat_mask >> (c as u32)) & 1) != 0
+                        } else {
+                            default_left
+                        }
+                    } else {
+                        v <= threshold
+                    };
                     i = if go_left { left } else { right };
                 }
             }
@@ -130,15 +150,20 @@ pub struct Model {
     pub objective: Objective,
     pub feature_names: Vec<String>,
     base: f32,
+    n_classes: usize,
     trees: Vec<Tree>,
     /// Суммарный выигрыш разбиений по каждому признаку — его «важность».
     pub gain: Vec<f64>,
 }
 
 impl Model {
-    /// Сырое предсказание: логит для Logistic, оценка для LambdaRank.
+    /// Сырое предсказание: логит для Logistic, оценка для LambdaRank/Regression (для Multiclass — логит класса 0).
     pub fn predict(&self, row: &[f32]) -> f32 {
-        self.base + self.trees.iter().map(|t| t.predict(row)).sum::<f32>()
+        if self.n_classes <= 1 {
+            self.base + self.trees.iter().map(|t| t.predict(row)).sum::<f32>()
+        } else {
+            self.trees.iter().step_by(self.n_classes).map(|t| t.predict(row)).sum::<f32>()
+        }
     }
 
     /// Вероятность для Logistic.
@@ -146,14 +171,52 @@ impl Model {
         sigmoid(self.predict(row))
     }
 
+    /// Вероятности классов (для Multiclass — вектор длины `n_classes`, для Logistic — `[1-p, p]`).
+    pub fn predict_proba(&self, row: &[f32]) -> Vec<f32> {
+        if self.n_classes <= 1 {
+            let p = self.probability(row);
+            return vec![1.0 - p, p];
+        }
+        let mut logits = vec![0.0f32; self.n_classes];
+        for (idx, t) in self.trees.iter().enumerate() {
+            logits[idx % self.n_classes] += t.predict(row);
+        }
+        let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = 0.0f32;
+        for v in &mut logits {
+            *v = (*v - max_l).exp();
+            sum += *v;
+        }
+        for v in &mut logits {
+            *v /= sum.max(1e-12);
+        }
+        logits
+    }
+
+    /// Предсказанный класс (индекс максимальной вероятности).
+    pub fn predict_class(&self, row: &[f32]) -> usize {
+        if self.n_classes <= 1 {
+            return usize::from(self.probability(row) >= 0.5);
+        }
+        self.predict_proba(row)
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map_or(0, |(i, _)| i)
+    }
+
+    pub fn n_classes(&self) -> usize {
+        self.n_classes
+    }
+
     pub fn n_trees(&self) -> usize {
-        self.trees.len()
+        if self.n_classes <= 1 { self.trees.len() } else { self.trees.len() / self.n_classes }
     }
 
     /// Та же модель из первых `k` деревьев: число деревьев можно подобрать после одного обучения.
     pub fn truncated(&self, k: usize) -> Model {
         let mut m = self.clone();
-        m.trees.truncate(k);
+        m.trees.truncate(k * self.n_classes.max(1));
         m
     }
 
@@ -172,8 +235,12 @@ impl Model {
             Objective::Logistic => "logistic",
             Objective::LambdaRank => "lambdarank",
             Objective::Regression => "regression",
+            Objective::Multiclass => "multiclass",
         };
         writeln!(s, "objective {obj}").unwrap();
+        if self.objective == Objective::Multiclass {
+            writeln!(s, "classes {}", self.n_classes).unwrap();
+        }
         writeln!(s, "features {}", self.feature_names.join("\t")).unwrap();
         writeln!(s, "gain {}", self.gain.iter().map(|g| g.to_string()).collect::<Vec<_>>().join(" ")).unwrap();
         writeln!(s, "base {}", self.base).unwrap();
@@ -183,8 +250,12 @@ impl Model {
                 .iter()
                 .map(|n| match n {
                     Node::Leaf(v) => format!("L{v}"),
-                    Node::Split { feature, threshold, left, right, default_left } => {
-                        format!("S{feature},{threshold},{left},{right},{}", *default_left as u8)
+                    Node::Split { feature, threshold, cat_mask, left, right, default_left } => {
+                        if *cat_mask != 0 {
+                            format!("C{feature},{cat_mask},{left},{right},{}", *default_left as u8)
+                        } else {
+                            format!("S{feature},{threshold},{left},{right},{}", *default_left as u8)
+                        }
                     }
                 })
                 .collect();
@@ -206,7 +277,13 @@ impl Model {
             "logistic" => Objective::Logistic,
             "lambdarank" => Objective::LambdaRank,
             "regression" => Objective::Regression,
+            "multiclass" => Objective::Multiclass,
             o => return Err(format!("unknown objective {o}")),
+        };
+        let n_classes = if objective == Objective::Multiclass {
+            field("classes")?.parse().map_err(|_| "bad classes")?
+        } else {
+            1
         };
         let feature_names: Vec<String> = field("features")?.split('\t').filter(|s| !s.is_empty()).map(String::from).collect();
         let gain = field("gain")?.split_whitespace().map(|g| g.parse().map_err(|_| "bad gain")).collect::<Result<_, _>>()?;
@@ -219,6 +296,19 @@ impl Model {
             for tok in body.split_whitespace() {
                 nodes.push(if let Some(v) = tok.strip_prefix('L') {
                     Node::Leaf(v.parse().map_err(|_| bad(l))?)
+                } else if let Some(rest) = tok.strip_prefix('C') {
+                    let p: Vec<&str> = rest.split(',').collect();
+                    if p.len() != 5 {
+                        return Err(bad(l));
+                    }
+                    Node::Split {
+                        feature: p[0].parse().map_err(|_| bad(l))?,
+                        threshold: 0.0,
+                        cat_mask: p[1].parse().map_err(|_| bad(l))?,
+                        left: p[2].parse().map_err(|_| bad(l))?,
+                        right: p[3].parse().map_err(|_| bad(l))?,
+                        default_left: p[4] != "0",
+                    }
                 } else {
                     let p: Vec<&str> = tok.strip_prefix('S').ok_or_else(|| bad(l))?.split(',').collect();
                     if p.len() != 4 && p.len() != 5 {
@@ -227,6 +317,7 @@ impl Model {
                     Node::Split {
                         feature: p[0].parse().map_err(|_| bad(l))?,
                         threshold: p[1].parse().map_err(|_| bad(l))?,
+                        cat_mask: 0,
                         left: p[2].parse().map_err(|_| bad(l))?,
                         right: p[3].parse().map_err(|_| bad(l))?,
                         default_left: p.get(4).is_none_or(|&v| v != "0"),
@@ -235,7 +326,7 @@ impl Model {
             }
             trees.push(Tree { nodes });
         }
-        Ok(Model { objective, feature_names, base, trees, gain })
+        Ok(Model { objective, feature_names, base, n_classes, trees, gain })
     }
 }
 
@@ -497,7 +588,18 @@ fn lambdarank_part(
 
 /// Обучает модель. `feature_names` — для важности и сохранения.
 pub fn train(data: &Dataset, objective: Objective, params: &Params, feature_names: &[&str]) -> Model {
-    train_inner(data, None, objective, params, feature_names, 0)
+    train_inner(data, None, objective, params, feature_names, 0, TrainOptions::default())
+}
+
+/// Обучает модель с дополнительными опциями (веса примеров, категориальные признаки).
+pub fn train_with_options(
+    data: &Dataset,
+    objective: Objective,
+    params: &Params,
+    feature_names: &[&str],
+    options: TrainOptions<'_>,
+) -> Model {
+    train_inner(data, None, objective, params, feature_names, 0, options)
 }
 
 /// Обучает модель с ранней остановкой (`patience` деревьев без улучшения на `val`).
@@ -509,10 +611,10 @@ pub fn train_with_early_stopping(
     feature_names: &[&str],
     patience: usize,
 ) -> Model {
-    train_inner(data, Some(val), objective, params, feature_names, patience.max(1))
+    train_inner(data, Some(val), objective, params, feature_names, patience.max(1), TrainOptions::default())
 }
 
-fn eval_loss(objective: Objective, val: &Dataset, pred: &[f32]) -> f32 {
+fn eval_loss(objective: Objective, val: &Dataset, pred: &[f32], n_classes: usize) -> f32 {
     match objective {
         Objective::Logistic => {
             let eps = 1e-7f32;
@@ -532,6 +634,28 @@ fn eval_loss(objective: Objective, val: &Dataset, pred: &[f32]) -> f32 {
             sum / val.n().max(1) as f32
         }
         Objective::LambdaRank => -ndcg_at(pred, &val.y, &val.groups, 3),
+        Objective::Multiclass => {
+            let eps = 1e-7f32;
+            let mut sum = 0.0f32;
+            for i in 0..val.n() {
+                let logits = &pred[i * n_classes..(i + 1) * n_classes];
+                let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exp_s: f32 = logits.iter().map(|&v| (v - max_l).exp()).sum();
+                let target = (val.y[i] as usize).min(n_classes - 1);
+                let p = ((logits[target] - max_l).exp() / exp_s.max(1e-12)).max(eps);
+                sum -= p.ln();
+            }
+            sum / val.n().max(1) as f32
+        }
+    }
+}
+
+fn cat_bin(v: f32, max_cat: usize) -> u8 {
+    if v.is_nan() {
+        max_cat as u8
+    } else {
+        let c = v as i64;
+        if c >= 0 && (c as usize) < max_cat { c as u8 } else { max_cat as u8 }
     }
 }
 
@@ -542,16 +666,32 @@ fn train_inner(
     params: &Params,
     feature_names: &[&str],
     patience: usize,
+    options: TrainOptions<'_>,
 ) -> Model {
     let (n, d) = (data.n(), data.d);
     assert_eq!(data.x.len(), n * d, "x must hold n × d values");
     assert_eq!(feature_names.len(), d, "one name per feature");
+    if !options.weights.is_empty() {
+        assert_eq!(options.weights.len(), n, "weights must have length n");
+    }
+    if !options.categorical.is_empty() {
+        assert_eq!(options.categorical.len(), d, "categorical must have length d");
+    }
     if objective == Objective::LambdaRank {
         assert_eq!(data.groups.iter().sum::<usize>(), n, "group sizes must add up to n");
     }
+    let n_classes = if objective == Objective::Multiclass {
+        let k = data.y.iter().map(|&v| v as usize).max().unwrap_or(0) + 1;
+        assert!(k >= 2, "Multiclass requires at least 2 classes (0..K-1)");
+        k
+    } else {
+        1
+    };
+    let is_cat = |f: usize| options.categorical.get(f).copied().unwrap_or(false);
 
     // корзины: x_bin[i * d + f] — номер корзины признака f у примера i (последняя корзина — NaN)
     let max_bins = params.bins.min(254);
+    let mut cat_counts = vec![0usize; d];
     let edges: Vec<Vec<f32>> = if d >= 4 && n >= 4096 {
         let mut out: Vec<Option<Vec<f32>>> = vec![None; d];
         let t = threads().min(d);
@@ -565,8 +705,12 @@ fn train_inner(
                 sc.spawn(move || {
                     for (k, dst) in slot.iter_mut().enumerate() {
                         let f = start_f + k;
-                        let mut col: Vec<f32> = (0..n).map(|i| data.x[i * d + f]).collect();
-                        *dst = Some(bin_edges(&mut col, max_bins));
+                        if is_cat(f) {
+                            *dst = Some(Vec::new());
+                        } else {
+                            let mut col: Vec<f32> = (0..n).map(|i| data.x[i * d + f]).collect();
+                            *dst = Some(bin_edges(&mut col, max_bins));
+                        }
                     }
                 });
             }
@@ -574,9 +718,27 @@ fn train_inner(
         out.into_iter().map(|e| e.unwrap()).collect()
     } else {
         (0..d)
-            .map(|f| bin_edges(&mut (0..n).map(|i| data.x[i * d + f]).collect(), max_bins))
+            .map(|f| {
+                if is_cat(f) {
+                    Vec::new()
+                } else {
+                    bin_edges(&mut (0..n).map(|i| data.x[i * d + f]).collect(), max_bins)
+                }
+            })
             .collect()
     };
+    for f in 0..d {
+        if is_cat(f) {
+            let mut m = 0usize;
+            for i in 0..n {
+                let v = data.x[i * d + f];
+                if !v.is_nan() && v >= 0.0 {
+                    m = m.max(v as usize + 1);
+                }
+            }
+            cat_counts[f] = m.clamp(2, 127);
+        }
+    }
     let mut x_bin = vec![0u8; n * d];
     if n >= 8192 {
         let t = threads();
@@ -586,16 +748,27 @@ fn train_inner(
                 let row0 = c_idx * rows_per;
                 let x_slice = &data.x[row0 * d..row0 * d + chunk.len()];
                 let edges_ref = &edges;
+                let cats_ref = &cat_counts;
                 sc.spawn(move || {
                     for (k, dst) in chunk.iter_mut().enumerate() {
-                        *dst = bin_of(&edges_ref[k % d], x_slice[k]);
+                        let f = k % d;
+                        *dst = if cats_ref[f] > 0 {
+                            cat_bin(x_slice[k], cats_ref[f])
+                        } else {
+                            bin_of(&edges_ref[f], x_slice[k])
+                        };
                     }
                 });
             }
         });
     } else {
         for (k, dst) in x_bin.iter_mut().enumerate() {
-            *dst = bin_of(&edges[k % d], data.x[k]);
+            let f = k % d;
+            *dst = if cat_counts[f] > 0 {
+                cat_bin(data.x[k], cat_counts[f])
+            } else {
+                bin_of(&edges[f], data.x[k])
+            };
         }
     }
     // то же по столбцам: разбиение узла читает один признак у его строк
@@ -622,158 +795,241 @@ fn train_inner(
             *dst = x_bin[(k % n) * d + k / n];
         }
     }
-    let n_bins: Vec<usize> = edges.iter().map(|e| e.len() + 2).collect();
+    let n_bins: Vec<usize> = (0..d)
+        .map(|f| if cat_counts[f] > 0 { cat_counts[f] + 1 } else { edges[f].len() + 2 })
+        .collect();
     let bins = Bins::new(&n_bins);
+    let has_weights = !options.weights.is_empty();
 
     let base = match objective {
         Objective::Logistic => {
-            let p = (data.y.iter().sum::<f32>() / n.max(1) as f32).clamp(1e-4, 1.0 - 1e-4);
+            let (mut sw, mut sy) = (0.0f64, 0.0f64);
+            for i in 0..n {
+                let w = if has_weights { options.weights[i] as f64 } else { 1.0 };
+                sw += w;
+                sy += w * data.y[i] as f64;
+            }
+            let p = (sy / sw.max(1e-12)).clamp(1e-4, 1.0 - 1e-4) as f32;
             (p / (1.0 - p)).ln()
         }
-        Objective::LambdaRank => 0.0,
-        Objective::Regression => data.y.iter().sum::<f32>() / n.max(1) as f32,
+        Objective::LambdaRank | Objective::Multiclass => 0.0,
+        Objective::Regression => {
+            let (mut sw, mut sy) = (0.0f64, 0.0f64);
+            for i in 0..n {
+                let w = if has_weights { options.weights[i] as f64 } else { 1.0 };
+                sw += w;
+                sy += w * data.y[i] as f64;
+            }
+            (sy / sw.max(1e-12)) as f32
+        }
     };
-    let mut pred = vec![base; n];
+    let mut pred = vec![base; n * n_classes];
     let (mut g, mut h) = (vec![0f32; n], vec![0f32; n]);
-    let mut trees = Vec::with_capacity(params.trees);
+    let mut trees = Vec::with_capacity(params.trees * n_classes);
     let mut gain_by_feature = vec![0f64; d];
     let mut rng = Rng::new(params.seed);
     // начало каждой группы: подвыборка у LambdaRank — целыми группами (пары — внутри групп)
     let units: Vec<(usize, usize)> = match objective {
         Objective::LambdaRank => data.groups.iter().scan(0, |s, &len| { *s += len; Some((*s - len, *s)) }).collect(),
-        Objective::Logistic | Objective::Regression => (0..n).map(|i| (i, i + 1)).collect(),
+        Objective::Logistic | Objective::Regression | Objective::Multiclass => (0..n).map(|i| (i, i + 1)).collect(),
     };
     let mut in_sample = vec![true; n];
-    let use_goss = params.goss_top < 1.0 && params.goss_other > 0.0 && units.len() >= 16;
+    let use_goss = params.goss_top < 1.0 && params.goss_other > 0.0 && units.len() >= 16 && objective != Objective::Multiclass;
     let mut unit_order: Vec<usize> = (0..units.len()).collect();
     let mut unit_scores: Vec<f32> = vec![0.0; units.len()];
     let rank_tables = (objective == Objective::LambdaRank).then(|| RankTables::new(&data.y, &data.groups));
     let pool = ThreadPool::new(threads());
-    let mut val_pred = val.map(|v| vec![base; v.n()]);
+    let mut val_pred = val.map(|v| vec![base; v.n() * n_classes]);
     let mut best_loss = f32::INFINITY;
-    let mut best_trees = 0usize;
+    let mut best_iters = 0usize;
     let mut stale = 0usize;
 
-    for _ in 0..params.trees {
-        match objective {
-            Objective::Logistic => {
-                for i in 0..n {
-                    let p = sigmoid(pred[i]);
-                    g[i] = p - data.y[i];
-                    h[i] = (p * (1.0 - p)).max(1e-6);
-                }
-            }
-            Objective::LambdaRank => {
-                g.fill(0.0);
-                h.fill(0.0);
-                lambdarank_grads(&pool, &pred, &data.y, &data.groups, rank_tables.as_ref().unwrap(), &mut g, &mut h);
-            }
-            Objective::Regression => {
-                for i in 0..n {
-                    g[i] = pred[i] - data.y[i];
-                    h[i] = 1.0;
-                }
-            }
-        }
-        let rows: Vec<u32> = if use_goss {
-            in_sample.fill(false);
-            let top_k = ((units.len() as f32 * params.goss_top).round() as usize).clamp(1, units.len() - 1);
-            let other_rate = params.goss_other.clamp(1e-4, 1.0);
-            let weight = (1.0 - params.goss_top) / other_rate;
-            for (u, &(a, b)) in units.iter().enumerate() {
-                unit_scores[u] = g[a..b].iter().map(|v| v.abs()).sum();
-            }
-            unit_order.select_nth_unstable_by(top_k - 1, |&u1, &u2| unit_scores[u2].total_cmp(&unit_scores[u1]));
-            let mut rows = Vec::with_capacity(n);
-            for &u in &unit_order[..top_k] {
-                let (a, b) = units[u];
-                in_sample[a..b].fill(true);
-                rows.extend(a as u32..b as u32);
-            }
-            for &u in &unit_order[top_k..] {
-                if rng.next() < other_rate {
-                    let (a, b) = units[u];
-                    in_sample[a..b].fill(true);
-                    for i in a..b {
-                        g[i] *= weight;
-                        h[i] *= weight;
-                    }
-                    rows.extend(a as u32..b as u32);
-                }
-            }
-            rows
-        } else if params.subsample < 1.0 {
-            let mut rows = Vec::new();
-            for &(a, b) in &units {
-                let take = rng.next() < params.subsample;
-                in_sample[a..b].fill(take);
-                if take {
-                    rows.extend(a as u32..b as u32);
-                }
-            }
-            rows
-        } else {
-            (0..n as u32).collect()
-        };
+    let mut rows: Vec<u32> = Vec::with_capacity(n);
+    let mut spare: Vec<u32> = Vec::with_capacity(n);
+    let hscratch = HistScratch::new(threads(), bins.total);
+    let mut probs_buf = if objective == Objective::Multiclass { vec![0.0f32; n * n_classes] } else { Vec::new() };
+    let mut class_pred = if objective == Objective::Multiclass { vec![0.0f32; n] } else { Vec::new() };
+
+    for iter_idx in 0..params.trees {
         let mut features: Vec<bool> = (0..d).map(|_| params.colsample >= 1.0 || rng.next() < params.colsample).collect();
         if !features.contains(&true) {
             features[(rng.next() * d as f32) as usize % d.max(1)] = true;
         }
-        let cols = Columns { x_bin: &x_bin, x_col: &x_col, d, bins: &bins, edges: &edges };
-        let tree = grow(&pool, &cols, &g, &h, params, rows, &features, &mut gain_by_feature, &mut pred);
-        // строки вне подвыборки — обычным проходом по дереву (для больших данных — параллельно)
-        if use_goss || params.subsample < 1.0 {
-            if n >= 8192 {
-                let t = threads();
-                let chunk = n.div_ceil(t);
-                std::thread::scope(|sc| {
-                    for (c_idx, pred_chunk) in pred.chunks_mut(chunk).enumerate() {
-                        let row0 = c_idx * chunk;
-                        let in_slice = &in_sample[row0..row0 + pred_chunk.len()];
-                        let x_slice = &data.x[row0 * d..(row0 + pred_chunk.len()) * d];
-                        let tree_ref = &tree;
-                        sc.spawn(move || {
-                            for (k, p_dst) in pred_chunk.iter_mut().enumerate() {
-                                if !in_slice[k] {
-                                    *p_dst += tree_ref.predict(&x_slice[k * d..(k + 1) * d]);
-                                }
-                            }
-                        });
-                    }
-                });
-            } else {
-                for i in (0..n).filter(|&i| !in_sample[i]) {
-                    pred[i] += tree.predict(data.row(i));
+        let cols = Columns { x_bin: &x_bin, x_col: &x_col, d, bins: &bins, edges: &edges, cat_counts: &cat_counts };
+
+        if objective == Objective::Multiclass {
+            for i in 0..n {
+                let logits = &pred[i * n_classes..(i + 1) * n_classes];
+                let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0f32;
+                for c in 0..n_classes {
+                    let e = (logits[c] - max_l).exp();
+                    probs_buf[i * n_classes + c] = e;
+                    sum += e;
+                }
+                for c in 0..n_classes {
+                    probs_buf[i * n_classes + c] /= sum.max(1e-12);
                 }
             }
-        }
-        trees.push(tree);
-        if let (Some(vdata), Some(vp)) = (val, val_pred.as_mut()) {
-            let last_tree = trees.last().unwrap();
-            for (i, p_dst) in vp.iter_mut().enumerate() {
-                *p_dst += last_tree.predict(vdata.row(i));
+            for c in 0..n_classes {
+                for i in 0..n {
+                    let p = probs_buf[i * n_classes + c];
+                    let target = if (data.y[i] as usize) == c { 1.0 } else { 0.0 };
+                    let w = if has_weights { options.weights[i] } else { 1.0 };
+                    g[i] = (p - target) * w;
+                    h[i] = (2.0 * p * (1.0 - p)).max(1e-6) * w;
+                    class_pred[i] = pred[i * n_classes + c];
+                }
+                rows.clear();
+                if params.subsample < 1.0 {
+                    for &(a, b) in &units {
+                        let take = rng.next() < params.subsample;
+                        in_sample[a..b].fill(take);
+                        if take {
+                            rows.extend(a as u32..b as u32);
+                        }
+                    }
+                } else {
+                    rows.extend(0..n as u32);
+                }
+                let tree = grow(&pool, &hscratch, &cols, &g, &h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut class_pred);
+                if params.subsample < 1.0 {
+                    for i in (0..n).filter(|&i| !in_sample[i]) {
+                        class_pred[i] += tree.predict(data.row(i));
+                    }
+                }
+                for i in 0..n {
+                    pred[i * n_classes + c] = class_pred[i];
+                }
+                trees.push(tree);
             }
-            let loss = eval_loss(objective, vdata, vp);
+        } else {
+            match objective {
+                Objective::Logistic => {
+                    for i in 0..n {
+                        let p = sigmoid(pred[i]);
+                        let w = if has_weights { options.weights[i] } else { 1.0 };
+                        g[i] = (p - data.y[i]) * w;
+                        h[i] = (p * (1.0 - p)).max(1e-6) * w;
+                    }
+                }
+                Objective::LambdaRank => {
+                    g.fill(0.0);
+                    h.fill(0.0);
+                    lambdarank_grads(&pool, &pred, &data.y, &data.groups, rank_tables.as_ref().unwrap(), &mut g, &mut h);
+                    if has_weights {
+                        for i in 0..n {
+                            g[i] *= options.weights[i];
+                            h[i] *= options.weights[i];
+                        }
+                    }
+                }
+                Objective::Regression => {
+                    for i in 0..n {
+                        let w = if has_weights { options.weights[i] } else { 1.0 };
+                        g[i] = (pred[i] - data.y[i]) * w;
+                        h[i] = w.max(1e-6);
+                    }
+                }
+                Objective::Multiclass => unreachable!(),
+            }
+            rows.clear();
+            if use_goss {
+                in_sample.fill(false);
+                let top_k = ((units.len() as f32 * params.goss_top).round() as usize).clamp(1, units.len() - 1);
+                let other_rate = params.goss_other.clamp(1e-4, 1.0);
+                let weight = (1.0 - params.goss_top) / other_rate;
+                for (u, &(a, b)) in units.iter().enumerate() {
+                    unit_scores[u] = g[a..b].iter().map(|v| v.abs()).sum();
+                }
+                unit_order.select_nth_unstable_by(top_k - 1, |&u1, &u2| unit_scores[u2].total_cmp(&unit_scores[u1]));
+                for &u in &unit_order[..top_k] {
+                    let (a, b) = units[u];
+                    in_sample[a..b].fill(true);
+                    rows.extend(a as u32..b as u32);
+                }
+                for &u in &unit_order[top_k..] {
+                    if rng.next() < other_rate {
+                        let (a, b) = units[u];
+                        in_sample[a..b].fill(true);
+                        for i in a..b {
+                            g[i] *= weight;
+                            h[i] *= weight;
+                        }
+                        rows.extend(a as u32..b as u32);
+                    }
+                }
+            } else if params.subsample < 1.0 {
+                for &(a, b) in &units {
+                    let take = rng.next() < params.subsample;
+                    in_sample[a..b].fill(take);
+                    if take {
+                        rows.extend(a as u32..b as u32);
+                    }
+                }
+            } else {
+                rows.extend(0..n as u32);
+            }
+            let tree = grow(&pool, &hscratch, &cols, &g, &h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut pred);
+            // строки вне подвыборки — обычным проходом по дереву (для больших данных — параллельно)
+            if use_goss || params.subsample < 1.0 {
+                if n >= 8192 {
+                    let t = threads();
+                    let chunk = n.div_ceil(t);
+                    std::thread::scope(|sc| {
+                        for (c_idx, pred_chunk) in pred.chunks_mut(chunk).enumerate() {
+                            let row0 = c_idx * chunk;
+                            let in_slice = &in_sample[row0..row0 + pred_chunk.len()];
+                            let x_slice = &data.x[row0 * d..(row0 + pred_chunk.len()) * d];
+                            let tree_ref = &tree;
+                            sc.spawn(move || {
+                                for (k, p_dst) in pred_chunk.iter_mut().enumerate() {
+                                    if !in_slice[k] {
+                                        *p_dst += tree_ref.predict(&x_slice[k * d..(k + 1) * d]);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                } else {
+                    for i in (0..n).filter(|&i| !in_sample[i]) {
+                        pred[i] += tree.predict(data.row(i));
+                    }
+                }
+            }
+            trees.push(tree);
+        }
+
+        if let (Some(vdata), Some(vp)) = (val, val_pred.as_mut()) {
+            let start_t = iter_idx * n_classes;
+            for c in 0..n_classes {
+                let t = &trees[start_t + c];
+                for i in 0..vdata.n() {
+                    vp[i * n_classes + c] += t.predict(vdata.row(i));
+                }
+            }
+            let loss = eval_loss(objective, vdata, vp, n_classes);
             if loss < best_loss - 1e-6 {
                 best_loss = loss;
-                best_trees = trees.len();
+                best_iters = iter_idx + 1;
                 stale = 0;
             } else {
                 stale += 1;
                 if stale >= patience {
-                    trees.truncate(best_trees.max(1));
+                    trees.truncate(best_iters.max(1) * n_classes);
                     break;
                 }
             }
         }
     }
-    if val.is_some() && best_trees > 0 && trees.len() > best_trees {
-        trees.truncate(best_trees);
+    if val.is_some() && best_iters > 0 && trees.len() > best_iters * n_classes {
+        trees.truncate(best_iters * n_classes);
     }
     Model {
         objective,
         feature_names: feature_names.iter().map(|s| s.to_string()).collect(),
         base,
+        n_classes,
         trees,
         gain: gain_by_feature,
     }
@@ -798,6 +1054,21 @@ impl Bins {
     }
 }
 
+type Hist = Vec<(f64, f64)>;
+
+/// Скретч-арена гистограмм для всех потоков (создаётся один раз на `train`).
+struct HistScratch {
+    per_thread: Vec<std::sync::Mutex<Vec<Hist>>>,
+    bins_total: usize,
+}
+
+impl HistScratch {
+    fn new(n_threads: usize, bins_total: usize) -> Self {
+        let per_thread = (0..n_threads).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        HistScratch { per_thread, bins_total }
+    }
+}
+
 /// Гистограмма (Σg, Σh) по корзинам всех признаков по строкам `rows` (строка x_bin лежит подряд).
 fn histogram_into(x_bin: &[u8], d: usize, bins: &Bins, g: &[f32], h: &[f32], rows: &[u32], hist: &mut [(f64, f64)]) {
     let offsets = &bins.offset;
@@ -813,17 +1084,15 @@ fn histogram_into(x_bin: &[u8], d: usize, bins: &Bins, g: &[f32], h: &[f32], row
     }
 }
 
-fn histogram(x_bin: &[u8], d: usize, bins: &Bins, g: &[f32], h: &[f32], rows: &[u32]) -> Vec<(f64, f64)> {
+fn histogram(x_bin: &[u8], d: usize, bins: &Bins, g: &[f32], h: &[f32], rows: &[u32]) -> Hist {
     let mut hist = vec![(0f64, 0f64); bins.total];
     histogram_into(x_bin, d, bins, g, h, rows, &mut hist);
     hist
 }
 
-type Hist = Vec<(f64, f64)>;
-
 /// Гистограммы нескольких узлов сразу: строки всех узлов режутся на куски, каждый поток
-/// накапливает свой локальный буфер на узел без пересоздания OS-потоков.
-fn histograms(pool: &ThreadPool, c: &Columns, g: &[f32], h: &[f32], jobs: &[&[u32]]) -> Vec<Hist> {
+/// переиспользует свой скретч-буфер без аллокаций и без пересоздания OS-потоков.
+fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, g: &[f32], h: &[f32], jobs: &[&[u32]]) -> Vec<Hist> {
     let total: usize = jobs.iter().map(|j| j.len()).sum();
     let t = threads().min(total / 2048).max(1);
     if t == 1 {
@@ -833,25 +1102,35 @@ fn histograms(pool: &ThreadPool, c: &Columns, g: &[f32], h: &[f32], jobs: &[&[u3
     let tasks: Vec<(usize, &[u32])> =
         jobs.iter().enumerate().flat_map(|(k, j)| j.chunks(piece).map(move |p| (k, p))).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let partials: Vec<std::sync::Mutex<Vec<Hist>>> =
-        (0..t).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+    let used_flags: Vec<std::sync::atomic::AtomicBool> =
+        (0..t).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
     pool.run(t, &|wid| {
-        let mut local: Vec<Vec<(f64, f64)>> = Vec::new();
+        let mut local = scratch.per_thread[wid].lock().unwrap();
+        let mut init = false;
         loop {
             let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let Some(&(job, rows)) = tasks.get(k) else { break };
-            if local.is_empty() {
-                local = (0..jobs.len()).map(|_| vec![(0.0, 0.0); c.bins.total]).collect();
+            if !init {
+                while local.len() < jobs.len() {
+                    local.push(vec![(0.0, 0.0); scratch.bins_total]);
+                }
+                for hbuf in local.iter_mut().take(jobs.len()) {
+                    hbuf.fill((0.0, 0.0));
+                }
+                used_flags[wid].store(true, std::sync::atomic::Ordering::Relaxed);
+                init = true;
             }
             histogram_into(c.x_bin, c.d, c.bins, g, h, rows, &mut local[job]);
         }
-        *partials[wid].lock().unwrap() = local;
     });
-    let mut out: Vec<Vec<(f64, f64)>> = (0..jobs.len()).map(|_| vec![(0.0, 0.0); c.bins.total]).collect();
-    for slot in partials {
-        let local = slot.into_inner().unwrap();
-        for (dst, src) in out.iter_mut().zip(local) {
-            for (o, v) in dst.iter_mut().zip(src) {
+    let mut out: Vec<Hist> = (0..jobs.len()).map(|_| vec![(0.0, 0.0); c.bins.total]).collect();
+    for (wid, flag) in used_flags.iter().enumerate() {
+        if !flag.load(std::sync::atomic::Ordering::Relaxed) {
+            continue;
+        }
+        let local = scratch.per_thread[wid].lock().unwrap();
+        for (dst, src) in out.iter_mut().zip(local.iter().take(jobs.len())) {
+            for (o, v) in dst.iter_mut().zip(src.iter()) {
                 o.0 += v.0;
                 o.1 += v.1;
             }
@@ -867,6 +1146,7 @@ struct Columns<'a> {
     d: usize,
     bins: &'a Bins,
     edges: &'a [Vec<f32>],
+    cat_counts: &'a [usize],
 }
 
 /// Одно дерево по уровням: у каждого узла — свой отрезок общего списка строк и гистограмма
@@ -876,11 +1156,13 @@ struct Columns<'a> {
 #[allow(clippy::type_complexity)]
 fn grow(
     pool: &ThreadPool,
+    hscratch: &HistScratch,
     c: &Columns,
     g: &[f32],
     h: &[f32],
     p: &Params,
-    mut rows: Vec<u32>,
+    rows: &mut [u32],
+    spare: &mut Vec<u32>,
     features: &[bool],
     gain_by_feature: &mut [f64],
     pred: &mut [f32],
@@ -888,18 +1170,18 @@ fn grow(
     let (bins, n, len) = (c.bins, g.len(), rows.len());
     let leaf = |gs: f64, hs: f64| (-soft_thresh(gs, p.alpha as f64) / (hs + p.lambda as f64)) as f32 * p.learning_rate;
     let mut nodes = vec![Node::Leaf(0.0)];
-    let mut spare = vec![0u32; len];
-    let root = histograms(pool, c, g, h, &[&rows]).pop().expect("one job");
+    spare.resize(len, 0);
+    let root = histograms(pool, hscratch, c, g, h, &[&rows[..]]).pop().expect("one job");
     let add = |pred: &mut [f32], rows: &[u32], v: f32| rows.iter().for_each(|&i| pred[i as usize] += v);
     // (номер узла, отрезок rows, гистограмма)
-    let mut frontier: Vec<(usize, usize, usize, Vec<(f64, f64)>)> = vec![(0, 0, len, root)];
+    let mut frontier: Vec<(usize, usize, usize, Hist)> = vec![(0, 0, len, root)];
     for level in 0..p.depth {
         let last = level + 1 == p.depth;
         // (левый, правый, a, m, b, гистограмма родителя, меньший ли левый)
         let mut split = Vec::new();
         for (node, a, b, hist) in frontier {
             let (gt, ht) = totals(bins, &hist);
-            let Some((f, bin, default_left, gain)) = best_split(bins, &hist, gt, ht, p, features) else {
+            let Some((f, bin, cat_mask, default_left, gain)) = best_split(bins, c.cat_counts, &hist, gt, ht, p, features) else {
                 let v = leaf(gt, ht);
                 nodes[node] = Node::Leaf(v);
                 add(pred, &rows[a..b], v);
@@ -913,7 +1195,13 @@ fn grow(
             for t in a..b {
                 let i = rows[t];
                 let cb = col[i as usize] as usize;
-                let go_left = if cb == nan_bin { default_left } else { cb <= bin };
+                let go_left = if cb == nan_bin {
+                    default_left
+                } else if cat_mask != 0 {
+                    ((cat_mask >> (cb as u32)) & 1) != 0
+                } else {
+                    cb <= bin
+                };
                 if go_left {
                     rows[m] = i;
                     m += 1;
@@ -925,7 +1213,18 @@ fn grow(
             rows[m..b].copy_from_slice(&spare[..k]);
             // суммы детей — из гистограммы родителя по признаку разбиения
             let row = &hist[bins.offset[f]..bins.offset[f] + bins.n_bins[f]];
-            let (mut gl, mut hl) = row[..=bin].iter().fold((0.0, 0.0), |(a, b), c| (a + c.0, b + c.1));
+            let (mut gl, mut hl) = if cat_mask != 0 {
+                let (mut s0, mut s1) = (0.0f64, 0.0f64);
+                for (cb, &(cg, ch)) in row.iter().enumerate().take(nan_bin) {
+                    if ((cat_mask >> (cb as u32)) & 1) != 0 {
+                        s0 += cg;
+                        s1 += ch;
+                    }
+                }
+                (s0, s1)
+            } else {
+                row[..=bin].iter().fold((0.0f64, 0.0f64), |(a, b), c| (a + c.0, b + c.1))
+            };
             if default_left {
                 gl += row[nan_bin].0;
                 hl += row[nan_bin].1;
@@ -934,7 +1233,8 @@ fn grow(
             let (vl, vr) = (leaf(gl, hl), leaf(gt - gl, ht - hl));
             nodes.push(Node::Leaf(vl));
             nodes.push(Node::Leaf(vr));
-            nodes[node] = Node::Split { feature: f, threshold: c.edges[f][bin], left: li, right: ri, default_left };
+            let threshold = if cat_mask != 0 { 0.0 } else { c.edges[f][bin] };
+            nodes[node] = Node::Split { feature: f, threshold, cat_mask, left: li, right: ri, default_left };
             if last {
                 add(pred, &rows[a..m], vl);
                 add(pred, &rows[m..b], vr);
@@ -944,10 +1244,10 @@ fn grow(
         }
         let small: Vec<&[u32]> =
             split.iter().map(|&(_, _, a, m, b, _, left)| if left { &rows[a..m] } else { &rows[m..b] }).collect();
-        let small = histograms(pool, c, g, h, &small);
+        let small = histograms(pool, hscratch, c, g, h, &small);
         frontier = Vec::new();
         for ((li, ri, a, m, b, hist, left), hs) in split.into_iter().zip(small) {
-            let hb: Vec<(f64, f64)> = hist.iter().zip(&hs).map(|(a, b)| (a.0 - b.0, a.1 - b.1)).collect();
+            let hb: Hist = hist.iter().zip(&hs).map(|(a, b)| (a.0 - b.0, a.1 - b.1)).collect();
             let (hl_, hr_) = if left { (hs, hb) } else { (hb, hs) };
             frontier.push((li, a, m, hl_));
             frontier.push((ri, m, b, hr_));
@@ -965,7 +1265,7 @@ fn grow(
 
 /// Σg и Σh узла — по корзинам первого признака (каждая строка лежит ровно в одной).
 fn totals(bins: &Bins, hist: &[(f64, f64)]) -> (f64, f64) {
-    hist[..bins.n_bins[0]].iter().fold((0.0, 0.0), |(a, b), c| (a + c.0, b + c.1))
+    hist[..bins.n_bins[0]].iter().fold((0.0f64, 0.0f64), |(a, b), c| (a + c.0, b + c.1))
 }
 
 #[inline]
@@ -981,20 +1281,22 @@ fn soft_thresh(g: f64, alpha: f64) -> f64 {
     }
 }
 
-/// Лучшее разбиение узла по его гистограмме: (признак, последняя корзина левой части, default_left, выигрыш).
+/// Лучшее разбиение узла по его гистограмме: (признак, корзина, cat_mask, default_left, выигрыш).
 fn best_split(
     bins: &Bins,
+    cat_counts: &[usize],
     hist: &[(f64, f64)],
     gt: f64,
     ht: f64,
     p: &Params,
     features: &[bool],
-) -> Option<(usize, usize, bool, f64)> {
+) -> Option<(usize, usize, u128, bool, f64)> {
     let (lambda, alpha, gamma) = (p.lambda as f64, p.alpha as f64, p.min_split_gain as f64);
     let min_h = p.min_child_hessian as f64;
     let gt_s = soft_thresh(gt, alpha);
     let parent = gt_s * gt_s / (ht + lambda);
-    let mut best: Option<(usize, usize, bool, f64)> = None;
+    let mut best: Option<(usize, usize, u128, bool, f64)> = None;
+    let mut cat_order: Vec<(usize, f64, f64, f64)> = Vec::new();
     for f in 0..bins.n_bins.len() {
         let nb = bins.n_bins[f];
         // nb - 1 — корзина NaN, поэтому для сплита нужно минимум 2 обычных корзины (nb >= 3)
@@ -1003,22 +1305,53 @@ fn best_split(
         }
         let row = &hist[bins.offset[f]..bins.offset[f] + nb];
         let (nan_g, nan_h) = row[nb - 1];
-        let (mut gl_base, mut hl_base) = (0f64, 0f64);
-        for (bin, &(bg, bh)) in row.iter().enumerate().take(nb - 2) {
-            gl_base += bg;
-            hl_base += bh;
-            // Проверяем NaN -> лево (и если NaN есть в узле, также NaN -> право)
-            let dirs: &[bool] = if nan_h > 0.0 { &[true, false] } else { &[true] };
-            for &def_left in dirs {
-                let (gl, hl) = if def_left { (gl_base + nan_g, hl_base + nan_h) } else { (gl_base, hl_base) };
-                let (gr, hr) = (gt - gl, ht - hl);
-                if hl < min_h || hr < min_h {
-                    continue;
+        let dirs: &[bool] = if nan_h > 0.0 { &[true, false] } else { &[true] };
+
+        if cat_counts[f] > 0 {
+            cat_order.clear();
+            for (cb, &(bg, bh)) in row.iter().enumerate().take(nb - 1) {
+                if bh > 0.0 {
+                    cat_order.push((cb, bg, bh, bg / (bh + lambda)));
                 }
-                let (gls, grs) = (soft_thresh(gl, alpha), soft_thresh(gr, alpha));
-                let gain = gls * gls / (hl + lambda) + grs * grs / (hr + lambda) - parent - gamma;
-                if gain > 1e-9 && best.is_none_or(|(_, _, _, b)| gain > b) {
-                    best = Some((f, bin, def_left, gain));
+            }
+            if cat_order.len() < 2 {
+                continue;
+            }
+            cat_order.sort_by(|a, b| a.3.total_cmp(&b.3));
+            let (mut gl_base, mut hl_base, mut mask) = (0f64, 0f64, 0u128);
+            for &(cb, bg, bh, _) in cat_order.iter().take(cat_order.len() - 1) {
+                gl_base += bg;
+                hl_base += bh;
+                mask |= 1u128 << (cb as u32);
+                for &def_left in dirs {
+                    let (gl, hl) = if def_left { (gl_base + nan_g, hl_base + nan_h) } else { (gl_base, hl_base) };
+                    let (gr, hr) = (gt - gl, ht - hl);
+                    if hl < min_h || hr < min_h {
+                        continue;
+                    }
+                    let (gls, grs) = (soft_thresh(gl, alpha), soft_thresh(gr, alpha));
+                    let gain = gls * gls / (hl + lambda) + grs * grs / (hr + lambda) - parent - gamma;
+                    if gain > 1e-9 && best.is_none_or(|(_, _, _, _, b)| gain > b) {
+                        best = Some((f, 0, mask, def_left, gain));
+                    }
+                }
+            }
+        } else {
+            let (mut gl_base, mut hl_base) = (0f64, 0f64);
+            for (bin, &(bg, bh)) in row.iter().enumerate().take(nb - 2) {
+                gl_base += bg;
+                hl_base += bh;
+                for &def_left in dirs {
+                    let (gl, hl) = if def_left { (gl_base + nan_g, hl_base + nan_h) } else { (gl_base, hl_base) };
+                    let (gr, hr) = (gt - gl, ht - hl);
+                    if hl < min_h || hr < min_h {
+                        continue;
+                    }
+                    let (gls, grs) = (soft_thresh(gl, alpha), soft_thresh(gr, alpha));
+                    let gain = gls * gls / (hl + lambda) + grs * grs / (hr + lambda) - parent - gamma;
+                    if gain > 1e-9 && best.is_none_or(|(_, _, _, _, b)| gain > b) {
+                        best = Some((f, bin, 0, def_left, gain));
+                    }
                 }
             }
         }

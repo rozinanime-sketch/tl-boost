@@ -1,0 +1,12 @@
+[package]
+name = "tl-boost-py"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "tl_boost"
+crate-type = ["cdylib"]
+
+[dependencies]
+tl-boost = { path = ".." }
+pyo3 = { version = "0.22", features = ["extension-module"] }

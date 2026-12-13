@@ -1,4 +1,4 @@
-use tl_boost::{ndcg_at, train, train_with_early_stopping, Dataset, Model, Objective, Params};
+use tl_boost::{ndcg_at, train, train_with_early_stopping, train_with_options, Dataset, Model, Objective, Params, TrainOptions};
 
 /// Простой генератор (LCG), чтобы тесты не зависели от других крейтов.
 struct Lcg(u64);
@@ -164,4 +164,62 @@ fn early_stopping_truncates_before_max_trees() {
     assert!(m.n_trees() <= 200);
     let acc = (0..val.n()).filter(|&i| (m.probability(val.row(i)) > 0.5) == (val.y[i] > 0.5)).count() as f32 / val.n() as f32;
     assert!(acc > 0.94, "early stopping acc {acc}");
+}
+
+#[test]
+fn multiclass_learns_three_classes_and_roundtrips() {
+    let mut r = Lcg(77);
+    let mut make = |n: usize| -> Dataset {
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        for _ in 0..n {
+            let (a, b) = (r.next(), r.next());
+            x.extend([a, b]);
+            let cls = if a + b < 0.7 { 0.0 } else if a > b { 1.0 } else { 2.0 };
+            y.push(cls);
+        }
+        Dataset { x, d: 2, y, groups: Vec::new() }
+    };
+    let (tr, te) = (make(1500), make(300));
+    let p = Params { trees: 60, depth: 3, ..Params::default() };
+    let m = train(&tr, Objective::Multiclass, &p, &["a", "b"]);
+    assert_eq!(m.n_classes(), 3);
+    let acc = (0..te.n()).filter(|&i| m.predict_class(te.row(i)) == te.y[i] as usize).count() as f32 / te.n() as f32;
+    assert!(acc > 0.90, "multiclass acc {acc}");
+
+    let back = Model::load(&m.save()).unwrap();
+    assert_eq!(back.n_classes(), 3);
+    for i in 0..20 {
+        assert_eq!(back.predict_proba(te.row(i)), m.predict_proba(te.row(i)));
+    }
+}
+
+#[test]
+fn categorical_split_and_sample_weights_work() {
+    let mut r = Lcg(55);
+    let mut make = |n: usize| -> (Dataset, Vec<f32>) {
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        let mut w = Vec::new();
+        for _ in 0..n {
+            // Категория 0 и 3 -> класс 1; категория 1, 2, 4 -> класс 0 (немонотонная зависимость!)
+            let cat = ((r.next() * 5.0) as usize).min(4);
+            let label = if cat == 0 || cat == 3 { 1.0 } else { 0.0 };
+            x.extend([cat as f32, r.next()]);
+            y.push(label);
+            w.push(if label > 0.5 { 2.0 } else { 1.0 });
+        }
+        (Dataset { x, d: 2, y, groups: Vec::new() }, w)
+    };
+    let ((tr, w), (te, _)) = (make(1200), make(300));
+    let p = Params { trees: 20, depth: 2, ..Params::default() };
+    let opts = TrainOptions { weights: &w, categorical: &[true, false] };
+    let m = train_with_options(&tr, Objective::Logistic, &p, &["cat", "noise"], opts);
+    let acc = (0..te.n()).filter(|&i| (m.probability(te.row(i)) > 0.5) == (te.y[i] > 0.5)).count() as f32 / te.n() as f32;
+    assert!(acc > 0.98, "categorical acc {acc}");
+
+    let back = Model::load(&m.save()).unwrap();
+    for i in 0..20 {
+        assert_eq!(back.predict(te.row(i)), m.predict(te.row(i)));
+    }
 }
