@@ -177,25 +177,7 @@ impl TLBooster {
         if d != self.n_features {
             return Err(PyValueError::new_err("feature count mismatch"));
         }
-        let n = flat.len() / d;
-        if n < 2048 {
-            return Ok(flat.chunks_exact(d).map(|r| m.predict(r)).collect());
-        }
-        let t = std::thread::available_parallelism().map_or(4, |k| k.get()).min(8);
-        let mut out = vec![0.0f32; n];
-        let chunk = n.div_ceil(t);
-        std::thread::scope(|sc| {
-            for (c_idx, dst_chunk) in out.chunks_mut(chunk).enumerate() {
-                let row0 = c_idx * chunk;
-                let x_slice = &flat[row0 * d..(row0 + dst_chunk.len()) * d];
-                sc.spawn(move || {
-                    for (k, dst) in dst_chunk.iter_mut().enumerate() {
-                        *dst = m.predict(&x_slice[k * d..(k + 1) * d]);
-                    }
-                });
-            }
-        });
-        Ok(out)
+        Ok(m.predict_batch(&flat, d))
     }
 
     fn predict_proba(&self, py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<f32>>> {
@@ -204,25 +186,10 @@ impl TLBooster {
         if d != self.n_features {
             return Err(PyValueError::new_err("feature count mismatch"));
         }
+        let flat_p = m.predict_proba_batch(&flat, d);
         let n = flat.len() / d;
-        if n < 2048 {
-            return Ok(flat.chunks_exact(d).map(|r| m.predict_proba(r)).collect());
-        }
-        let t = std::thread::available_parallelism().map_or(4, |k| k.get()).min(8);
-        let mut out = vec![Vec::new(); n];
-        let chunk = n.div_ceil(t);
-        std::thread::scope(|sc| {
-            for (c_idx, dst_chunk) in out.chunks_mut(chunk).enumerate() {
-                let row0 = c_idx * chunk;
-                let x_slice = &flat[row0 * d..(row0 + dst_chunk.len()) * d];
-                sc.spawn(move || {
-                    for (k, dst) in dst_chunk.iter_mut().enumerate() {
-                        *dst = m.predict_proba(&x_slice[k * d..(k + 1) * d]);
-                    }
-                });
-            }
-        });
-        Ok(out)
+        let nc = flat_p.len().checked_div(n).unwrap_or(0);
+        Ok(flat_p.chunks_exact(nc).map(|r| r.to_vec()).collect())
     }
 
     fn save(&self) -> PyResult<String> {

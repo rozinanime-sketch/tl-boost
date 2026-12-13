@@ -232,15 +232,125 @@ impl Model {
             logits[idx % self.n_classes] += t.predict(row);
         }
         let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let mut sum = 0.0f32;
-        for v in &mut logits {
-            *v = (*v - max_l).exp();
-            sum += *v;
+        let mut probs64 = vec![0.0f64; self.n_classes];
+        let mut sum = 0.0f64;
+        for (dst, &v) in probs64.iter_mut().zip(&logits) {
+            let e = ((v - max_l) as f64).exp();
+            *dst = e;
+            sum += e;
         }
-        for v in &mut logits {
-            *v /= sum.max(1e-12);
+        let inv = 1.0 / sum.max(1e-12);
+        probs64.into_iter().map(|e| (e * inv) as f32).collect()
+    }
+
+    /// Быстрое батчевое предсказание: дерево во внешнем цикле, блок из 64 строк внутри (дерево остаётся в L1).
+    pub fn predict_batch(&self, x: &[f32], d: usize) -> Vec<f32> {
+        let n = x.len().checked_div(d).unwrap_or(0);
+        let base_v = if self.n_classes <= 1 {
+            self.base
+        } else {
+            self.class_base.first().copied().unwrap_or(self.base)
+        };
+        let mut out = vec![base_v; n];
+        let step = self.n_classes.max(1);
+        let run_block = |x_blk: &[f32], o_blk: &mut [f32]| {
+            const BLK: usize = 64;
+            for (xc, oc) in x_blk.chunks(BLK * d).zip(o_blk.chunks_mut(BLK)) {
+                for t in self.trees.iter().step_by(step) {
+                    for (k, o) in oc.iter_mut().enumerate() {
+                        *o += t.predict(&xc[k * d..(k + 1) * d]);
+                    }
+                }
+            }
+        };
+        if n >= 4096 {
+            let t = threads();
+            let chunk = n.div_ceil(t);
+            std::thread::scope(|sc| {
+                for (c_idx, o_chunk) in out.chunks_mut(chunk).enumerate() {
+                    let row0 = c_idx * chunk;
+                    let x_chunk = &x[row0 * d..(row0 + o_chunk.len()) * d];
+                    sc.spawn(move || run_block(x_chunk, o_chunk));
+                }
+            });
+        } else {
+            run_block(x, &mut out);
         }
-        logits
+        out
+    }
+
+    /// Быстрое батчевое предсказание вероятностей (плоский выход `n * max(n_classes, 2)`).
+    pub fn predict_proba_batch(&self, x: &[f32], d: usize) -> Vec<f32> {
+        let n = x.len().checked_div(d).unwrap_or(0);
+        if self.n_classes <= 1 {
+            let raw = self.predict_batch(x, d);
+            let mut out = Vec::with_capacity(n * 2);
+            for z in raw {
+                let p = sigmoid(z);
+                out.push(1.0 - p);
+                out.push(p);
+            }
+            return out;
+        }
+        let nc = self.n_classes;
+        let mut out = vec![0.0f32; n * nc];
+        let run_block = |x_blk: &[f32], o_blk: &mut [f32]| {
+            const BLK: usize = 64;
+            let m = o_blk.len() / nc;
+            for r in 0..m {
+                if self.class_base.len() == nc {
+                    o_blk[r * nc..(r + 1) * nc].copy_from_slice(&self.class_base);
+                }
+            }
+            for (xc, oc) in x_blk.chunks(BLK * d).zip(o_blk.chunks_mut(BLK * nc)) {
+                let rows_in_blk = oc.len() / nc;
+                for (idx, t) in self.trees.iter().enumerate() {
+                    let c = idx % nc;
+                    for k in 0..rows_in_blk {
+                        oc[k * nc + c] += t.predict(&xc[k * d..(k + 1) * d]);
+                    }
+                }
+                for k in 0..rows_in_blk {
+                    let row_o = &mut oc[k * nc..(k + 1) * nc];
+                    let max_l = row_o.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let mut sum = 0.0f64;
+                    let mut tmp = [0.0f64; 32];
+                    if nc <= 32 {
+                        for c in 0..nc {
+                            let e = ((row_o[c] - max_l) as f64).exp();
+                            tmp[c] = e;
+                            sum += e;
+                        }
+                        let inv = 1.0 / sum.max(1e-12);
+                        for c in 0..nc {
+                            row_o[c] = (tmp[c] * inv) as f32;
+                        }
+                    } else {
+                        let mut v64: Vec<f64> = row_o.iter().map(|&v| ((v - max_l) as f64).exp()).collect();
+                        let s: f64 = v64.iter().sum();
+                        let inv = 1.0 / s.max(1e-12);
+                        for (dst, v) in row_o.iter_mut().zip(v64.drain(..)) {
+                            *dst = (v * inv) as f32;
+                        }
+                    }
+                }
+            }
+        };
+        if n >= 2048 {
+            let t = threads();
+            let chunk = n.div_ceil(t);
+            std::thread::scope(|sc| {
+                for (c_idx, o_chunk) in out.chunks_mut(chunk * nc).enumerate() {
+                    let row0 = c_idx * chunk;
+                    let rows_c = o_chunk.len() / nc;
+                    let x_chunk = &x[row0 * d..(row0 + rows_c) * d];
+                    sc.spawn(move || run_block(x_chunk, o_chunk));
+                }
+            });
+        } else {
+            run_block(x, &mut out);
+        }
+        out
     }
 
     /// Предсказанный класс (индекс максимальной вероятности).
@@ -1043,7 +1153,7 @@ fn train_inner(
 
     let mut rows: Vec<u32> = Vec::with_capacity(n);
     let mut spare: Vec<u32> = Vec::with_capacity(n);
-    let mut gh: Vec<(i32, i32)> = vec![(0, 0); n];
+    let mut gh: Vec<(f32, f32)> = vec![(0.0, 0.0); n];
     let hscratch = HistScratch::new(threads(), bins.total);
     let mut probs_buf = if objective == Objective::Multiclass { vec![0.0f32; n * n_classes] } else { Vec::new() };
     let mut class_pred = if objective == Objective::Multiclass { vec![0.0f32; n] } else { Vec::new() };
@@ -1067,18 +1177,33 @@ fn train_inner(
         };
 
         if objective == Objective::Multiclass {
-            for i in 0..n {
-                let logits = &pred[i * n_classes..(i + 1) * n_classes];
-                let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut sum = 0.0f32;
-                for c in 0..n_classes {
-                    let e = (logits[c] - max_l).exp();
-                    probs_buf[i * n_classes + c] = e;
-                    sum += e;
+            let softmax_chunk = |pred_c: &[f32], probs_c: &mut [f32]| {
+                for (logits, dst) in pred_c.chunks_exact(n_classes).zip(probs_c.chunks_exact_mut(n_classes)) {
+                    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let mut sum = 0.0f32;
+                    for c in 0..n_classes {
+                        let e = (logits[c] - max_l).exp();
+                        dst[c] = e;
+                        sum += e;
+                    }
+                    let inv = 1.0 / sum.max(1e-12);
+                    for v in dst.iter_mut() {
+                        *v *= inv;
+                    }
                 }
-                for c in 0..n_classes {
-                    probs_buf[i * n_classes + c] /= sum.max(1e-12);
-                }
+            };
+            if n >= 16384 {
+                let t = threads();
+                let chunk = n.div_ceil(t);
+                std::thread::scope(|sc| {
+                    for (c_idx, probs_c) in probs_buf.chunks_mut(chunk * n_classes).enumerate() {
+                        let row0 = c_idx * chunk;
+                        let pred_c = &pred[row0 * n_classes..row0 * n_classes + probs_c.len()];
+                        sc.spawn(move || softmax_chunk(pred_c, probs_c));
+                    }
+                });
+            } else {
+                softmax_chunk(&pred, &mut probs_buf);
             }
             let k_factor = (n_classes - 1) as f32 / n_classes as f32;
             for c in 0..n_classes {
@@ -1086,8 +1211,7 @@ fn train_inner(
                     let p = probs_buf[i * n_classes + c];
                     let target = if (data.y[i] as usize) == c { 1.0 } else { 0.0 };
                     let w = if has_weights { options.weights[i] } else { 1.0 };
-                    g[i] = (p - target) * w;
-                    h[i] = (2.0 * p * (1.0 - p) * k_factor).max(1e-6) * w;
+                    gh[i] = ((p - target) * w, (2.0 * p * (1.0 - p) * k_factor).max(1e-6) * w);
                     class_pred[i] = pred[i * n_classes + c];
                 }
                 rows.clear();
@@ -1102,8 +1226,7 @@ fn train_inner(
                 } else {
                     rows.extend(0..n as u32);
                 }
-                let (inv_g, inv_h) = quantize_grads(&g, &h, &mut gh);
-                let ctx = TreeCtx { pool: &pool, hscratch: &hscratch, c: &cols, gh: &gh, inv_g, inv_h, p: params, features: &features };
+                let ctx = TreeCtx { pool: &pool, hscratch: &hscratch, c: &cols, gh: &gh, p: params, features: &features };
                 let tree = grow_tree(&ctx, &mut rows, &mut spare, &mut gain_by_feature, &mut class_pred);
                 if params.subsample < 1.0 {
                     for i in (0..n).filter(|&i| !in_sample[i]) {
@@ -1219,7 +1342,7 @@ fn train_inner(
                             in_sample[a..b].fill(true);
                             rows.extend(a as u32..b as u32);
                         } else {
-                            let p = (s / tau).max(1e-4);
+                            let p = (s / tau).max(0.05);
                             if rng.next() < p {
                                 let w = 1.0 / p;
                                 in_sample[a..b].fill(true);
@@ -1243,8 +1366,10 @@ fn train_inner(
             } else {
                 rows.extend(0..n as u32);
             }
-            let (inv_g, inv_h) = quantize_grads(&g, &h, &mut gh);
-            let ctx = TreeCtx { pool: &pool, hscratch: &hscratch, c: &cols, gh: &gh, inv_g, inv_h, p: params, features: &features };
+            for ((&gv, &hv), dst) in g.iter().zip(h.iter()).zip(gh.iter_mut()) {
+                *dst = (gv, hv);
+            }
+            let ctx = TreeCtx { pool: &pool, hscratch: &hscratch, c: &cols, gh: &gh, p: params, features: &features };
             let tree = grow_tree(&ctx, &mut rows, &mut spare, &mut gain_by_feature, &mut pred);
             // строки вне подвыборки — обычным проходом по дереву (для больших данных — параллельно)
             if use_goss || use_mvs || params.subsample < 1.0 {
@@ -1330,24 +1455,7 @@ impl Bins {
     }
 }
 
-type Hist = Vec<(i32, i32)>;
-
-/// Квантует `g` и `h` в `i32` с гарантией отсутствия переполнения при сумме до `n` элементов.
-fn quantize_grads(g: &[f32], h: &[f32], gh: &mut [(i32, i32)]) -> (f64, f64) {
-    let n = g.len().max(1) as f64;
-    let mut max_g = 0.0f32;
-    let mut max_h = 0.0f32;
-    for (&gv, &hv) in g.iter().zip(h.iter()) {
-        max_g = max_g.max(gv.abs());
-        max_h = max_h.max(hv.abs());
-    }
-    let scale_g = ((1.5e9 / n) / (max_g.max(1e-12) as f64)) as f32;
-    let scale_h = ((1.5e9 / n) / (max_h.max(1e-12) as f64)) as f32;
-    for ((&gv, &hv), dst) in g.iter().zip(h.iter()).zip(gh.iter_mut()) {
-        *dst = ((gv * scale_g) as i32, (hv * scale_h) as i32);
-    }
-    (1.0 / scale_g as f64, 1.0 / scale_h as f64)
-}
+type Hist = Vec<(f64, f64)>;
 
 /// Скретч-арена гистограмм для всех потоков и переиспользования буферов `Hist` (создаётся один раз на `train`).
 struct HistScratch {
@@ -1365,11 +1473,11 @@ impl HistScratch {
     fn take(&self, zero: bool) -> Hist {
         if let Some(mut h) = self.free_hists.lock().unwrap().pop() {
             if zero {
-                h.fill((0, 0));
+                h.fill((0.0, 0.0));
             }
             return h;
         }
-        vec![(0, 0); self.bins_total]
+        vec![(0.0, 0.0); self.bins_total]
     }
 
     fn put(&self, h: Hist) {
@@ -1377,12 +1485,12 @@ impl HistScratch {
     }
 }
 
-/// Гистограмма (Σg, Σh) в fixed-point `i32` (8 байт/корзина -> 2x меньше кэша и AVX2-редукция).
-fn histogram_into(x_bin: &[u8], d: usize, bins: &Bins, gh: &[(i32, i32)], rows: &[u32], hist: &mut [(i32, i32)]) {
+/// Гистограмма (Σg, Σh) в `f64` по строкам.
+fn histogram_into(x_bin: &[u8], d: usize, bins: &Bins, gh: &[(f32, f32)], rows: &[u32], hist: &mut [(f64, f64)]) {
     let offsets = &bins.offset;
     for &i in rows {
         let i = i as usize;
-        let (gi, hi) = gh[i];
+        let (gi, hi) = (gh[i].0 as f64, gh[i].1 as f64);
         let row_bins = &x_bin[i * d..(i + 1) * d];
         for (&off, &b) in offsets.iter().zip(row_bins.iter()) {
             let c = &mut hist[off + b as usize];
@@ -1392,54 +1500,54 @@ fn histogram_into(x_bin: &[u8], d: usize, bins: &Bins, gh: &[(i32, i32)], rows: 
     }
 }
 
-/// Построение гистограммы по одному столбцу `x_col` (512 байт в L1 + 2 аккумулятора против store-to-load конфликтов).
-fn histogram_col_into(col: &[u8], gh: &[(i32, i32)], rows: &[u32], out: &mut [(i32, i32)]) {
+/// Построение гистограммы по одному столбцу `x_col` (в L1 + 2 аккумулятора против store-to-load конфликтов).
+fn histogram_col_into(col: &[u8], gh: &[(f32, f32)], rows: &[u32], out: &mut [(f64, f64)]) {
     let nb = out.len();
     if nb <= 64 {
-        let mut h0 = [(0i32, 0i32); 64];
-        let mut h1 = [(0i32, 0i32); 64];
+        let mut h0 = [(0.0f64, 0.0f64); 64];
+        let mut h1 = [(0.0f64, 0.0f64); 64];
         let (chunks, rem) = rows.as_chunks::<2>();
         for &[r0, r1] in chunks {
             let (i0, i1) = (r0 as usize, r1 as usize);
             let (b0, b1) = ((col[i0] as usize) & 63, (col[i1] as usize) & 63);
             let (g0, h0v) = gh[i0];
             let (g1, h1v) = gh[i1];
-            h0[b0].0 += g0;
-            h0[b0].1 += h0v;
-            h1[b1].0 += g1;
-            h1[b1].1 += h1v;
+            h0[b0].0 += g0 as f64;
+            h0[b0].1 += h0v as f64;
+            h1[b1].0 += g1 as f64;
+            h1[b1].1 += h1v as f64;
         }
         for &i in rem {
             let i = i as usize;
             let b = (col[i] as usize) & 63;
             let (gi, hi) = gh[i];
-            h0[b].0 += gi;
-            h0[b].1 += hi;
+            h0[b].0 += gi as f64;
+            h0[b].1 += hi as f64;
         }
         for b in 0..nb {
             out[b] = (h0[b].0 + h1[b].0, h0[b].1 + h1[b].1);
         }
         return;
     }
-    let mut h0 = [(0i32, 0i32); 256];
-    let mut h1 = [(0i32, 0i32); 256];
+    let mut h0 = [(0.0f64, 0.0f64); 256];
+    let mut h1 = [(0.0f64, 0.0f64); 256];
     let (chunks, rem) = rows.as_chunks::<2>();
     for &[r0, r1] in chunks {
         let (i0, i1) = (r0 as usize, r1 as usize);
         let (b0, b1) = (col[i0] as usize, col[i1] as usize);
         let (g0, h0v) = gh[i0];
         let (g1, h1v) = gh[i1];
-        h0[b0].0 += g0;
-        h0[b0].1 += h0v;
-        h1[b1].0 += g1;
-        h1[b1].1 += h1v;
+        h0[b0].0 += g0 as f64;
+        h0[b0].1 += h0v as f64;
+        h1[b1].0 += g1 as f64;
+        h1[b1].1 += h1v as f64;
     }
     for &i in rem {
         let i = i as usize;
         let b = col[i] as usize;
         let (gi, hi) = gh[i];
-        h0[b].0 += gi;
-        h0[b].1 += hi;
+        h0[b].0 += gi as f64;
+        h0[b].1 += hi as f64;
     }
     for b in 0..nb {
         out[b] = (h0[b].0 + h1[b].0, h0[b].1 + h1[b].1);
@@ -1450,7 +1558,7 @@ fn histogram_col_into(col: &[u8], gh: &[(i32, i32)], rows: &[u32], out: &mut [(i
 /// - когда узлов мало и признаков много (`d >= 24`), строим по столбцам (feature-parallel) без слияния потоков;
 /// - когда узлов много (`jobs.len() >= 4`), распределяем целые узлы между потоками (node-parallel);
 /// - иначе режем строки на куски (row-parallel) с переиспользованием скретч-арены.
-fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, gh: &[(i32, i32)], jobs: &[&[u32]]) -> Vec<Hist> {
+fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, gh: &[(f32, f32)], jobs: &[&[u32]]) -> Vec<Hist> {
     let total: usize = jobs.iter().map(|j| j.len()).sum();
     let max_job = jobs.iter().map(|j| j.len()).max().unwrap_or(0);
     if c.d >= 24 && (1024..=131072).contains(&total) && c.bins.n_bins.iter().all(|&b| b <= 256) {
@@ -1458,7 +1566,7 @@ fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, gh: &[(i32,
         let tn = threads().min(jobs.len() * c.d);
         if tn > 1 {
             let mut out: Vec<Hist> = (0..jobs.len()).map(|_| scratch.take(false)).collect();
-            type FeatTask<'a> = (usize, usize, std::sync::Mutex<&'a mut [(i32, i32)]>);
+            type FeatTask<'a> = (usize, usize, std::sync::Mutex<&'a mut [(f64, f64)]>);
             let mut tasks: Vec<FeatTask<'_>> = Vec::with_capacity(jobs.len() * c.d);
             for (job_idx, hist) in out.iter_mut().enumerate() {
                 let mut rest = hist.as_mut_slice();
@@ -1525,10 +1633,10 @@ fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, gh: &[(i32,
             let Some(&(job, rows)) = tasks.get(k) else { break };
             if !init {
                 while local.len() < jobs.len() {
-                    local.push(vec![(0, 0); scratch.bins_total]);
+                    local.push(vec![(0.0, 0.0); scratch.bins_total]);
                 }
                 for hbuf in local.iter_mut().take(jobs.len()) {
-                    hbuf.fill((0, 0));
+                    hbuf.fill((0.0, 0.0));
                 }
                 used_flags[wid].store(true, std::sync::atomic::Ordering::Relaxed);
                 init = true;
@@ -1833,9 +1941,7 @@ struct TreeCtx<'a> {
     pool: &'a ThreadPool,
     hscratch: &'a HistScratch,
     c: &'a Columns<'a>,
-    gh: &'a [(i32, i32)],
-    inv_g: f64,
-    inv_h: f64,
+    gh: &'a [(f32, f32)],
     p: &'a Params,
     features: &'a [bool],
 }
@@ -1858,12 +1964,12 @@ fn grow_tree(
 
 fn child_sums(
     ctx: &TreeCtx<'_>,
-    hist: &[(i32, i32)],
+    hist: &[(f64, f64)],
     split: (usize, usize, u128, bool),
     gt: f64,
     ht: f64,
 ) -> (f64, f64) {
-    let (c, inv_g, inv_h) = (ctx.c, ctx.inv_g, ctx.inv_h);
+    let c = ctx.c;
     let (f, bin, cat_mask, default_left) = split;
     let bins = c.bins;
     let nan_bin = c.orig_n_bins[f] - 1;
@@ -1872,12 +1978,12 @@ fn child_sums(
         let it = &items[item_idx];
         let brow = &hist[bins.offset[col_idx]..bins.offset[col_idx] + bins.n_bins[col_idx]];
         let nz_cnt = it.nb_orig - 2;
-        let (mut nz_g, mut nz_h) = (0i64, 0i64);
+        let (mut nz_g, mut nz_h) = (0.0f64, 0.0f64);
         for &(bg, bh) in &brow[it.b_off..it.b_off + nz_cnt] {
-            nz_g += bg as i64;
-            nz_h += bh as i64;
+            nz_g += bg;
+            nz_h += bh;
         }
-        let (zg, zh) = (gt - nz_g as f64 * inv_g, ht - nz_h as f64 * inv_h);
+        let (zg, zh) = (gt - nz_g, ht - nz_h);
         let (mut s0, mut s1) = (0.0f64, 0.0f64);
         for ob in 0..=bin {
             if ob == it.zero_bin {
@@ -1885,8 +1991,8 @@ fn child_sums(
                 s1 += zh;
             } else {
                 let mapped = it.b_off + if ob > it.zero_bin { ob - 1 } else { ob };
-                s0 += brow[mapped].0 as f64 * inv_g;
-                s1 += brow[mapped].1 as f64 * inv_h;
+                s0 += brow[mapped].0;
+                s1 += brow[mapped].1;
             }
         }
         (s0, s1)
@@ -1894,22 +2000,22 @@ fn child_sums(
         let col_idx = c.efb.map_or(f, |e| e.feat_to_col[f].0);
         let row = &hist[bins.offset[col_idx]..bins.offset[col_idx] + bins.n_bins[col_idx]];
         let (mut c0, mut c1) = if cat_mask != 0 {
-            let (mut s0, mut s1) = (0i64, 0i64);
+            let (mut s0, mut s1) = (0.0f64, 0.0f64);
             for (cb, &(cg, ch)) in row.iter().enumerate().take(nan_bin) {
                 if ((cat_mask >> (cb as u32)) & 1) != 0 {
-                    s0 += cg as i64;
-                    s1 += ch as i64;
+                    s0 += cg;
+                    s1 += ch;
                 }
             }
             (s0, s1)
         } else {
-            row[..=bin].iter().fold((0i64, 0i64), |(a, b), c| (a + c.0 as i64, b + c.1 as i64))
+            row[..=bin].iter().fold((0.0f64, 0.0f64), |(a, b), c| (a + c.0, b + c.1))
         };
         if default_left {
-            c0 += row[nan_bin].0 as i64;
-            c1 += row[nan_bin].1 as i64;
+            c0 += row[nan_bin].0;
+            c1 += row[nan_bin].1;
         }
-        (c0 as f64 * inv_g, c1 as f64 * inv_h)
+        (c0, c1)
     }
 }
 
@@ -1924,7 +2030,7 @@ fn grow(
     gain_by_feature: &mut [f64],
     pred: &mut [f32],
 ) -> Tree {
-    let (pool, hscratch, c, gh, inv_g, inv_h, p) = (ctx.pool, ctx.hscratch, ctx.c, ctx.gh, ctx.inv_g, ctx.inv_h, ctx.p);
+    let (pool, hscratch, c, gh, p) = (ctx.pool, ctx.hscratch, ctx.c, ctx.gh, ctx.p);
     let (bins, n, len) = (c.bins, gh.len(), rows.len());
     let leaf = |gs: f64, hs: f64| (-soft_thresh(gs, p.alpha as f64) / (hs + p.lambda as f64)) as f32 * p.learning_rate;
     let mut nodes = vec![Node::Leaf(0.0)];
@@ -1938,7 +2044,7 @@ fn grow(
         // (левый, правый, a, m, b, гистограмма родителя, меньший ли левый)
         let mut split = Vec::new();
         for (node, a, b, hist) in frontier {
-            let (gt, ht) = totals(bins, &hist, inv_g, inv_h);
+            let (gt, ht) = totals(bins, &hist);
             let Some((f, bin, cat_mask, default_left, gain)) = best_split(ctx, &hist, gt, ht) else {
                 let v = leaf(gt, ht);
                 nodes[node] = Node::Leaf(v);
@@ -1983,7 +2089,7 @@ fn grow(
     }
     // глубина 0: один лист без разбиений
     for (node, a, b, hist) in frontier {
-        let (gt, ht) = totals(bins, &hist, inv_g, inv_h);
+        let (gt, ht) = totals(bins, &hist);
         let v = leaf(gt, ht);
         nodes[node] = Node::Leaf(v);
         add(pred, &rows[a..b], v);
@@ -2033,14 +2139,14 @@ fn grow_leafwise(
     gain_by_feature: &mut [f64],
     pred: &mut [f32],
 ) -> Tree {
-    let (pool, hscratch, c, gh, inv_g, inv_h, p) = (ctx.pool, ctx.hscratch, ctx.c, ctx.gh, ctx.inv_g, ctx.inv_h, ctx.p);
+    let (pool, hscratch, c, gh, p) = (ctx.pool, ctx.hscratch, ctx.c, ctx.gh, ctx.p);
     let (bins, n, len) = (c.bins, gh.len(), rows.len());
     let leaf = |gs: f64, hs: f64| (-soft_thresh(gs, p.alpha as f64) / (hs + p.lambda as f64)) as f32 * p.learning_rate;
     let add = |pred: &mut [f32], rows: &[u32], v: f32| rows.iter().for_each(|&i| pred[i as usize] += v);
     let mut nodes = vec![Node::Leaf(0.0)];
     spare.resize(len, 0);
     let root = histograms(pool, hscratch, c, gh, &[&rows[..]]).pop().expect("one job");
-    let (gt0, ht0) = totals(bins, &root, inv_g, inv_h);
+    let (gt0, ht0) = totals(bins, &root);
     let mut heap = std::collections::BinaryHeap::new();
     if let Some((f, bin, cat_mask, default_left, gain)) = best_split(ctx, &root, gt0, ht0) {
         heap.push(LeafCand { gain, node: 0, a: 0, b: len, depth: 0, hist: root, f, bin, cat_mask, default_left, gt: gt0, ht: ht0 });
@@ -2087,7 +2193,7 @@ fn grow_leafwise(
         }
         let (hl_, hr_) = if left_smaller { (small_hist, cand.hist) } else { (cand.hist, small_hist) };
         for (cnode, ca, cb, chist) in [(li, cand.a, m, hl_), (ri, m, cand.b, hr_)] {
-            let (gt, ht) = totals(bins, &chist, inv_g, inv_h);
+            let (gt, ht) = totals(bins, &chist);
             if let Some((f, bin, cat_mask, default_left, gain)) = best_split(ctx, &chist, gt, ht) {
                 heap.push(LeafCand { gain, node: cnode, a: ca, b: cb, depth: child_depth, hist: chist, f, bin, cat_mask, default_left, gt, ht });
             } else {
@@ -2115,7 +2221,7 @@ fn grow_symmetric(
     gain_by_feature: &mut [f64],
     pred: &mut [f32],
 ) -> Tree {
-    let (pool, hscratch, c, gh, inv_g, inv_h, p) = (ctx.pool, ctx.hscratch, ctx.c, ctx.gh, ctx.inv_g, ctx.inv_h, ctx.p);
+    let (pool, hscratch, c, gh, p) = (ctx.pool, ctx.hscratch, ctx.c, ctx.gh, ctx.p);
     let (bins, n, len) = (c.bins, gh.len(), rows.len());
     let leaf = |gs: f64, hs: f64| (-soft_thresh(gs, p.alpha as f64) / (hs + p.lambda as f64)) as f32 * p.learning_rate;
     spare.resize(len, 0);
@@ -2153,7 +2259,7 @@ fn grow_symmetric(
 
     let mut leaves = Vec::with_capacity(frontier.len());
     for (a, b, hist) in frontier {
-        let (gt, ht) = totals(bins, &hist, inv_g, inv_h);
+        let (gt, ht) = totals(bins, &hist);
         let v = leaf(gt, ht);
         leaves.push(v);
         for &i in &rows[a..b] {
@@ -2168,14 +2274,14 @@ fn best_symmetric_split(
     ctx: &TreeCtx<'_>,
     frontier: &[(usize, usize, Hist)],
 ) -> Option<(usize, usize, bool, f64)> {
-    let (c, inv_g, inv_h, p, features) = (ctx.c, ctx.inv_g, ctx.inv_h, ctx.p, ctx.features);
+    let (c, p, features) = (ctx.c, ctx.p, ctx.features);
     let bins = c.bins;
     let (lambda, alpha, gamma) = (p.lambda as f64, p.alpha as f64, p.min_split_gain as f64);
     let min_h = p.min_child_hessian as f64;
     let node_totals: Vec<(f64, f64, f64)> = frontier
         .iter()
         .map(|(_, _, h)| {
-            let (gt, ht) = totals(bins, h, inv_g, inv_h);
+            let (gt, ht) = totals(bins, h);
             let gs = soft_thresh(gt, alpha);
             (gt, ht, gs * gs / (ht + lambda))
         })
@@ -2188,7 +2294,7 @@ fn best_symmetric_split(
         }
         let col_idx = c.efb.map_or(f, |e| e.feat_to_col[f].0);
         let off = bins.offset[col_idx];
-        let mut gl_state = vec![(0i64, 0i64); frontier.len()];
+        let mut gl_state = vec![(0.0f64, 0.0f64); frontier.len()];
         for bin in 0..nb - 2 {
             let mut gain_left = 0.0f64;
             let mut gain_right = 0.0f64;
@@ -2196,11 +2302,11 @@ fn best_symmetric_split(
             let mut any_right = false;
             for (u_idx, (_, _, hist)) in frontier.iter().enumerate() {
                 let row = &hist[off..off + nb];
-                gl_state[u_idx].0 += row[bin].0 as i64;
-                gl_state[u_idx].1 += row[bin].1 as i64;
+                gl_state[u_idx].0 += row[bin].0;
+                gl_state[u_idx].1 += row[bin].1;
                 let (gt, ht, parent) = node_totals[u_idx];
-                let (nan_g, nan_h) = (row[nb - 1].0 as f64 * inv_g, row[nb - 1].1 as f64 * inv_h);
-                let (gl0, hl0) = (gl_state[u_idx].0 as f64 * inv_g + nan_g, gl_state[u_idx].1 as f64 * inv_h + nan_h);
+                let (nan_g, nan_h) = row[nb - 1];
+                let (gl0, hl0) = (gl_state[u_idx].0 + nan_g, gl_state[u_idx].1 + nan_h);
                 let (gr0, hr0) = (gt - gl0, ht - hl0);
                 if hl0 >= min_h && hr0 >= min_h {
                     let g = soft_thresh(gl0, alpha).powi(2) / (hl0 + lambda)
@@ -2212,7 +2318,7 @@ fn best_symmetric_split(
                         any_left = true;
                     }
                 }
-                let (gl1, hl1) = (gl_state[u_idx].0 as f64 * inv_g, gl_state[u_idx].1 as f64 * inv_h);
+                let (gl1, hl1) = gl_state[u_idx];
                 let (gr1, hr1) = (gt - gl1, ht - hl1);
                 if hl1 >= min_h && hr1 >= min_h {
                     let g = soft_thresh(gl1, alpha).powi(2) / (hl1 + lambda)
@@ -2237,9 +2343,8 @@ fn best_symmetric_split(
 }
 
 /// Σg и Σh узла — по корзинам первого признака (каждая строка лежит ровно в одной).
-fn totals(bins: &Bins, hist: &[(i32, i32)], inv_g: f64, inv_h: f64) -> (f64, f64) {
-    let (sg, sh) = hist[..bins.n_bins[0]].iter().fold((0i64, 0i64), |(a, b), c| (a + c.0 as i64, b + c.1 as i64));
-    (sg as f64 * inv_g, sh as f64 * inv_h)
+fn totals(bins: &Bins, hist: &[(f64, f64)]) -> (f64, f64) {
+    hist[..bins.n_bins[0]].iter().fold((0.0, 0.0), |(a, b), c| (a + c.0, b + c.1))
 }
 
 #[inline]
@@ -2258,11 +2363,11 @@ fn soft_thresh(g: f64, alpha: f64) -> f64 {
 /// Лучшее разбиение узла по его гистограмме: (признак, корзина, cat_mask, default_left, выигрыш).
 fn best_split(
     ctx: &TreeCtx<'_>,
-    hist: &[(i32, i32)],
+    hist: &[(f64, f64)],
     gt: f64,
     ht: f64,
 ) -> Option<(usize, usize, u128, bool, f64)> {
-    let (c, inv_g, inv_h, p, features) = (ctx.c, ctx.inv_g, ctx.inv_h, ctx.p, ctx.features);
+    let (c, p, features) = (ctx.c, ctx.p, ctx.features);
     let bins = c.bins;
     let (lambda, alpha, gamma) = (p.lambda as f64, p.alpha as f64, p.min_split_gain as f64);
     let min_h = p.min_child_hessian as f64;
@@ -2281,19 +2386,19 @@ fn best_split(
             let it = &items[item_idx];
             let brow = &hist[bins.offset[col_idx]..bins.offset[col_idx] + bins.n_bins[col_idx]];
             let nz_cnt = it.nb_orig - 2;
-            let (mut nz_g, mut nz_h) = (0i64, 0i64);
+            let (mut nz_g, mut nz_h) = (0.0f64, 0.0f64);
             for &(bg, bh) in &brow[it.b_off..it.b_off + nz_cnt] {
-                nz_g += bg as i64;
-                nz_h += bh as i64;
+                nz_g += bg;
+                nz_h += bh;
             }
-            let (zg, zh) = (gt - nz_g as f64 * inv_g, ht - nz_h as f64 * inv_h);
+            let (zg, zh) = (gt - nz_g, ht - nz_h);
             let (mut gl, mut hl) = (0f64, 0f64);
             for ob in 0..nb - 2 {
                 let (bg, bh) = if ob == it.zero_bin {
                     (zg, zh)
                 } else {
                     let mapped = it.b_off + if ob > it.zero_bin { ob - 1 } else { ob };
-                    (brow[mapped].0 as f64 * inv_g, brow[mapped].1 as f64 * inv_h)
+                    brow[mapped]
                 };
                 gl += bg;
                 hl += bh;
@@ -2311,15 +2416,13 @@ fn best_split(
         }
         let col_idx = c.efb.map_or(f, |e| e.feat_to_col[f].0);
         let row = &hist[bins.offset[col_idx]..bins.offset[col_idx] + bins.n_bins[col_idx]];
-        let (nan_g, nan_h) = (row[nb - 1].0 as f64 * inv_g, row[nb - 1].1 as f64 * inv_h);
+        let (nan_g, nan_h) = row[nb - 1];
         let dirs: &[bool] = if nan_h > 0.0 { &[true, false] } else { &[true] };
 
         if c.cat_counts[f] > 0 {
             cat_order.clear();
-            for (cb, &(bg_i, bh_i)) in row.iter().enumerate().take(nb - 1) {
-                let bh = bh_i as f64 * inv_h;
+            for (cb, &(bg, bh)) in row.iter().enumerate().take(nb - 1) {
                 if bh > 0.0 {
-                    let bg = bg_i as f64 * inv_g;
                     cat_order.push((cb, bg, bh, bg / (bh + lambda)));
                 }
             }
@@ -2346,11 +2449,10 @@ fn best_split(
                 }
             }
         } else {
-            let (mut gl_i, mut hl_i) = (0i64, 0i64);
+            let (mut gl_base, mut hl_base) = (0.0f64, 0.0f64);
             for (bin, &(bg, bh)) in row.iter().enumerate().take(nb - 2) {
-                gl_i += bg as i64;
-                hl_i += bh as i64;
-                let (gl_base, hl_base) = (gl_i as f64 * inv_g, hl_i as f64 * inv_h);
+                gl_base += bg;
+                hl_base += bh;
                 for &def_left in dirs {
                     let (gl, hl) = if def_left { (gl_base + nan_g, hl_base + nan_h) } else { (gl_base, hl_base) };
                     let (gr, hr) = (gt - gl, ht - hl);
