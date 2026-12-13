@@ -542,6 +542,35 @@ fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
+/// Быстрая табличная сигмоида с линейной интерполяцией для горячего цикла LambdaRank
+/// (таблица 8 КБ целиком сидит в L1-кэше, точность ~1e-5 на [-12, 12]).
+#[inline]
+fn fast_sigmoid(x: f32) -> f32 {
+    const N: usize = 2048;
+    const LO: f32 = -12.0;
+    const HI: f32 = 12.0;
+    const INV_STEP: f32 = (N - 1) as f32 / (HI - LO);
+    static TABLE: std::sync::OnceLock<[f32; N]> = std::sync::OnceLock::new();
+    let tbl = TABLE.get_or_init(|| {
+        let mut arr = [0.0f32; N];
+        let step = (HI - LO) / (N - 1) as f32;
+        for (i, slot) in arr.iter_mut().enumerate() {
+            *slot = sigmoid(LO + i as f32 * step);
+        }
+        arr
+    });
+    if x <= LO {
+        return 0.0;
+    }
+    if x >= HI {
+        return 1.0;
+    }
+    let pos = (x - LO) * INV_STEP;
+    let idx = (pos as usize).min(N - 2);
+    let frac = pos - idx as f32;
+    tbl[idx] + frac * (tbl[idx + 1] - tbl[idx])
+}
+
 /// Пороги корзин признака: значения ≤ edges[0] — корзина 0, и т. д.; последняя обычная — все
 /// конечные значения выше, а `edges.len() + 1` зарезервирована под `NaN`.
 fn bin_edges(values: &mut Vec<f32>, bins: usize) -> Vec<f32> {
@@ -662,7 +691,7 @@ fn lambdarank_part(
                     }
                     // i нужнее j: хотим s_i > s_j
                     let delta = ((gains[i] - gains[j]) * (discs[i] - discs[j])).abs() / idcg;
-                    let rho = sigmoid(-(s[i] - s[j]));
+                    let rho = fast_sigmoid(-(s[i] - s[j]));
                     g[start + i] -= rho * delta;
                     g[start + j] += rho * delta;
                     let w = (rho * (1.0 - rho) * delta).max(1e-6);
