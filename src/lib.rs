@@ -263,7 +263,7 @@ impl Model {
                 }
             }
         };
-        if n >= 4096 {
+        if n >= 256 && n * (self.trees.len() / step) >= 32_768 {
             let t = threads();
             let chunk = n.div_ceil(t);
             std::thread::scope(|sc| {
@@ -336,7 +336,7 @@ impl Model {
                 }
             }
         };
-        if n >= 2048 {
+        if n >= 256 && n * self.trees.len() >= 32_768 {
             let t = threads();
             let chunk = n.div_ceil(t);
             std::thread::scope(|sc| {
