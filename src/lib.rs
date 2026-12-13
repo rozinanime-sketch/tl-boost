@@ -460,12 +460,39 @@ impl Model {
         };
         let mut out = vec![base_v; n];
         let step = self.n_classes.max(1);
+        let all_std_num = self
+            .trees
+            .iter()
+            .step_by(step)
+            .all(|t| matches!(t, Tree::Standard { cat_masks, .. } if cat_masks.is_empty()));
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = all_std_num && is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
+        let _ = all_std_num;
+
         let run_block = |x_blk: &[f32], o_blk: &mut [f32]| {
             const BLK: usize = 64;
             for (xc, oc) in x_blk.chunks(BLK * d).zip(o_blk.chunks_mut(BLK)) {
                 let (o8, o_rem) = oc.as_chunks_mut::<8>();
                 let rem_off = o8.len() * 8;
                 for t in self.trees.iter().step_by(step) {
+                    if use_avx2 {
+                        #[cfg(target_arch = "x86_64")]
+                        if let Tree::Standard { nodes, .. } = t {
+                            for (k, o_arr) in o8.iter_mut().enumerate() {
+                                // SAFETY: `use_avx2` проверен выше, `xc` вмещает `8 * d`.
+                                let p = unsafe { predict_8_avx2(nodes, &xc[k * 8 * d..(k + 1) * 8 * d], d) };
+                                for j in 0..8 {
+                                    o_arr[j] += p[j];
+                                }
+                            }
+                            for (k, o) in o_rem.iter_mut().enumerate() {
+                                *o += t.predict(&xc[(rem_off + k) * d..(rem_off + k + 1) * d]);
+                            }
+                            continue;
+                        }
+                    }
                     for (k, o_arr) in o8.iter_mut().enumerate() {
                         let p = t.predict_8(&xc[k * 8 * d..(k + 1) * 8 * d], d);
                         for j in 0..8 {
@@ -480,15 +507,22 @@ impl Model {
         };
         if n >= 256 && n * (self.trees.len() / step) >= 32_768 {
             let t = threads();
+            #[derive(Clone, Copy)]
+            struct OutPtr(*mut f32);
+            unsafe impl Send for OutPtr {}
+            unsafe impl Sync for OutPtr {}
             let chunk = n.div_ceil(t);
-            let slices: Vec<std::sync::Mutex<&mut [f32]>> =
-                out.chunks_mut(chunk).map(std::sync::Mutex::new).collect();
+            let used = n.div_ceil(chunk);
+            let out_ptr = OutPtr(out.as_mut_ptr());
             let pool = self.pool.get_or_init(|| ThreadPool::new(t));
-            pool.run(slices.len(), &|wid| {
+            pool.run(used, &|wid| {
+                let p = out_ptr;
                 let row0 = wid * chunk;
-                let mut o_chunk = slices[wid].lock().unwrap();
-                let x_chunk = &x[row0 * d..(row0 + o_chunk.len()) * d];
-                run_block(x_chunk, &mut o_chunk);
+                let len = (n - row0).min(chunk);
+                // SAFETY: потоки работают со строго непересекающимися диапазонами `out[row0..row0 + len]`.
+                let o_chunk = unsafe { std::slice::from_raw_parts_mut(p.0.add(row0), len) };
+                let x_chunk = &x[row0 * d..(row0 + len) * d];
+                run_block(x_chunk, o_chunk);
             });
         } else {
             run_block(x, &mut out);
@@ -969,17 +1003,43 @@ fn fast_sigmoid(x: f32) -> f32 {
 fn bin_edges(values: &mut Vec<f32>, bins: usize) -> Vec<f32> {
     values.retain(|v| !v.is_nan());
     values.sort_by(f32::total_cmp);
-    if values.len() <= 1 || values[0] == *values.last().unwrap() {
+    if values.len() <= 1 || values[0] == *values.last().unwrap() || bins <= 1 {
         return Vec::new();
     }
-    let mut edges: Vec<f32> = (1..bins).map(|i| values[i * values.len() / bins]).collect();
-    edges.dedup();
-    if edges.len() + 1 < bins {
-        values.dedup();
-        if values.len() <= bins {
-            return values.windows(2).map(|w| (w[0] + w[1]) / 2.0).collect();
+    let mut distinct: Vec<(f32, usize)> = Vec::new();
+    for &v in values.iter() {
+        if let Some(last) = distinct.last_mut() {
+            if last.0 == v {
+                last.1 += 1;
+                continue;
+            }
+        }
+        distinct.push((v, 1));
+    }
+    if distinct.len() <= bins {
+        return distinct.windows(2).map(|w| (w[0].0 + w[1].0) * 0.5).collect();
+    }
+    let mut edges = Vec::with_capacity(bins - 1);
+    let mut rest_n = values.len();
+    let mut rest_bins = bins;
+    let mut acc = 0usize;
+    for i in 0..distinct.len() - 1 {
+        if rest_bins <= 1 {
+            break;
+        }
+        let (v, cnt) = distinct[i];
+        let next_v = distinct[i + 1].0;
+        let rem_unique = distinct.len() - 1 - i;
+        let thresh = (rest_n / rest_bins).max(1);
+        acc += cnt;
+        if acc >= thresh || rem_unique < rest_bins {
+            edges.push((v + next_v) * 0.5);
+            rest_n -= acc;
+            acc = 0;
+            rest_bins -= 1;
         }
     }
+    edges.dedup();
     edges
 }
 
