@@ -939,12 +939,14 @@ fn train_inner(
         .collect();
     let efb = EfbPlan::build(n, d, &x_col, &edges, &n_bins, &cat_counts);
     let hist_x_bin: Vec<u8>;
-    let (hist_x_ref, hist_d, bins) = if let Some(ref plan) = efb {
+    let hist_x_col_buf: Vec<u8>;
+    let (hist_x_ref, hist_x_col_ref, hist_d, bins) = if let Some(ref plan) = efb {
         hist_x_bin = plan.pack_rows(&x_col, n);
+        hist_x_col_buf = plan.pack_cols(&x_col, n);
         let b = Bins::new(&plan.bundle_bins);
-        (hist_x_bin.as_slice(), plan.bundle_bins.len(), b)
+        (hist_x_bin.as_slice(), hist_x_col_buf.as_slice(), plan.bundle_bins.len(), b)
     } else {
-        (x_bin.as_slice(), d, Bins::new(&n_bins))
+        (x_bin.as_slice(), x_col.as_slice(), d, Bins::new(&n_bins))
     };
     let has_weights = !options.weights.is_empty();
 
@@ -994,8 +996,7 @@ fn train_inner(
 
     let mut rows: Vec<u32> = Vec::with_capacity(n);
     let mut spare: Vec<u32> = Vec::with_capacity(n);
-    let mut gq: Vec<i32> = vec![0; n];
-    let mut hq: Vec<i32> = vec![0; n];
+    let mut gh: Vec<(i32, i32)> = vec![(0, 0); n];
     let hscratch = HistScratch::new(threads(), bins.total);
     let mut probs_buf = if objective == Objective::Multiclass { vec![0.0f32; n * n_classes] } else { Vec::new() };
     let mut class_pred = if objective == Objective::Multiclass { vec![0.0f32; n] } else { Vec::new() };
@@ -1007,6 +1008,7 @@ fn train_inner(
         }
         let cols = Columns {
             x_bin: hist_x_ref,
+            hist_x_col: hist_x_col_ref,
             x_col: &x_col,
             d: hist_d,
             orig_d: d,
@@ -1052,11 +1054,11 @@ fn train_inner(
                 } else {
                     rows.extend(0..n as u32);
                 }
-                let (inv_g, inv_h) = quantize_grads(&g, &h, &mut gq, &mut hq);
+                let (inv_g, inv_h) = quantize_grads(&g, &h, &mut gh);
                 let tree = if params.symmetric {
-                    grow_symmetric(&pool, &hscratch, &cols, &gq, &hq, inv_g, inv_h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut class_pred)
+                    grow_symmetric(&pool, &hscratch, &cols, &gh, inv_g, inv_h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut class_pred)
                 } else {
-                    grow(&pool, &hscratch, &cols, &gq, &hq, inv_g, inv_h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut class_pred)
+                    grow(&pool, &hscratch, &cols, &gh, inv_g, inv_h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut class_pred)
                 };
                 if params.subsample < 1.0 {
                     for i in (0..n).filter(|&i| !in_sample[i]) {
@@ -1196,11 +1198,11 @@ fn train_inner(
             } else {
                 rows.extend(0..n as u32);
             }
-            let (inv_g, inv_h) = quantize_grads(&g, &h, &mut gq, &mut hq);
+            let (inv_g, inv_h) = quantize_grads(&g, &h, &mut gh);
             let tree = if params.symmetric {
-                grow_symmetric(&pool, &hscratch, &cols, &gq, &hq, inv_g, inv_h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut pred)
+                grow_symmetric(&pool, &hscratch, &cols, &gh, inv_g, inv_h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut pred)
             } else {
-                grow(&pool, &hscratch, &cols, &gq, &hq, inv_g, inv_h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut pred)
+                grow(&pool, &hscratch, &cols, &gh, inv_g, inv_h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut pred)
             };
             // строки вне подвыборки — обычным проходом по дереву (для больших данных — параллельно)
             if use_goss || use_mvs || params.subsample < 1.0 {
@@ -1288,7 +1290,7 @@ impl Bins {
 type Hist = Vec<(i32, i32)>;
 
 /// Квантует `g` и `h` в `i32` с гарантией отсутствия переполнения при сумме до `n` элементов.
-fn quantize_grads(g: &[f32], h: &[f32], gq: &mut [i32], hq: &mut [i32]) -> (f64, f64) {
+fn quantize_grads(g: &[f32], h: &[f32], gh: &mut [(i32, i32)]) -> (f64, f64) {
     let n = g.len().max(1) as f64;
     let mut max_g = 0.0f32;
     let mut max_h = 0.0f32;
@@ -1298,9 +1300,8 @@ fn quantize_grads(g: &[f32], h: &[f32], gq: &mut [i32], hq: &mut [i32]) -> (f64,
     }
     let scale_g = ((1.5e9 / n) / (max_g.max(1e-12) as f64)) as f32;
     let scale_h = ((1.5e9 / n) / (max_h.max(1e-12) as f64)) as f32;
-    for ((&gv, &hv), (qg, qh)) in g.iter().zip(h.iter()).zip(gq.iter_mut().zip(hq.iter_mut())) {
-        *qg = (gv * scale_g) as i32;
-        *qh = (hv * scale_h) as i32;
+    for ((&gv, &hv), dst) in g.iter().zip(h.iter()).zip(gh.iter_mut()) {
+        *dst = ((gv * scale_g) as i32, (hv * scale_h) as i32);
     }
     (1.0 / scale_g as f64, 1.0 / scale_h as f64)
 }
@@ -1319,11 +1320,11 @@ impl HistScratch {
 }
 
 /// Гистограмма (Σg, Σh) в fixed-point `i32` (8 байт/корзина -> 2x меньше кэша и AVX2-редукция).
-fn histogram_into(x_bin: &[u8], d: usize, bins: &Bins, g: &[i32], h: &[i32], rows: &[u32], hist: &mut [(i32, i32)]) {
+fn histogram_into(x_bin: &[u8], d: usize, bins: &Bins, gh: &[(i32, i32)], rows: &[u32], hist: &mut [(i32, i32)]) {
     let offsets = &bins.offset;
     for &i in rows {
         let i = i as usize;
-        let (gi, hi) = (g[i], h[i]);
+        let (gi, hi) = gh[i];
         let row_bins = &x_bin[i * d..(i + 1) * d];
         for (&off, &b) in offsets.iter().zip(row_bins.iter()) {
             let c = &mut hist[off + b as usize];
@@ -1333,18 +1334,102 @@ fn histogram_into(x_bin: &[u8], d: usize, bins: &Bins, g: &[i32], h: &[i32], row
     }
 }
 
-fn histogram(x_bin: &[u8], d: usize, bins: &Bins, g: &[i32], h: &[i32], rows: &[u32]) -> Hist {
+/// Построение гистограммы по одному столбцу `x_col` (512 байт в L1 + 2 аккумулятора против store-to-load конфликтов).
+fn histogram_col_into(col: &[u8], gh: &[(i32, i32)], rows: &[u32], out: &mut [(i32, i32)]) {
+    let nb = out.len();
+    if nb <= 64 {
+        let mut h0 = [(0i32, 0i32); 64];
+        let mut h1 = [(0i32, 0i32); 64];
+        let (chunks, rem) = rows.as_chunks::<2>();
+        for &[r0, r1] in chunks {
+            let (i0, i1) = (r0 as usize, r1 as usize);
+            let (b0, b1) = ((col[i0] as usize) & 63, (col[i1] as usize) & 63);
+            let (g0, h0v) = gh[i0];
+            let (g1, h1v) = gh[i1];
+            h0[b0].0 += g0;
+            h0[b0].1 += h0v;
+            h1[b1].0 += g1;
+            h1[b1].1 += h1v;
+        }
+        for &i in rem {
+            let i = i as usize;
+            let b = (col[i] as usize) & 63;
+            let (gi, hi) = gh[i];
+            h0[b].0 += gi;
+            h0[b].1 += hi;
+        }
+        for b in 0..nb {
+            out[b] = (h0[b].0 + h1[b].0, h0[b].1 + h1[b].1);
+        }
+        return;
+    }
+    let mut h0 = [(0i32, 0i32); 256];
+    let mut h1 = [(0i32, 0i32); 256];
+    let (chunks, rem) = rows.as_chunks::<2>();
+    for &[r0, r1] in chunks {
+        let (i0, i1) = (r0 as usize, r1 as usize);
+        let (b0, b1) = (col[i0] as usize, col[i1] as usize);
+        let (g0, h0v) = gh[i0];
+        let (g1, h1v) = gh[i1];
+        h0[b0].0 += g0;
+        h0[b0].1 += h0v;
+        h1[b1].0 += g1;
+        h1[b1].1 += h1v;
+    }
+    for &i in rem {
+        let i = i as usize;
+        let b = col[i] as usize;
+        let (gi, hi) = gh[i];
+        h0[b].0 += gi;
+        h0[b].1 += hi;
+    }
+    for b in 0..nb {
+        out[b] = (h0[b].0 + h1[b].0, h0[b].1 + h1[b].1);
+    }
+}
+
+fn histogram(x_bin: &[u8], d: usize, bins: &Bins, gh: &[(i32, i32)], rows: &[u32]) -> Hist {
     let mut hist = vec![(0i32, 0i32); bins.total];
-    histogram_into(x_bin, d, bins, g, h, rows, &mut hist);
+    histogram_into(x_bin, d, bins, gh, rows, &mut hist);
     hist
 }
 
 /// Гистограммы нескольких узлов сразу:
+/// - когда узлов мало и признаков много (`d >= 24`), строим по столбцам (feature-parallel) без слияния потоков;
 /// - когда узлов много (`jobs.len() >= 4`), распределяем целые узлы между потоками (node-parallel);
-/// - когда узлов мало, режем строки на куски (row-parallel) с переиспользованием скретч-арены.
-fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, g: &[i32], h: &[i32], jobs: &[&[u32]]) -> Vec<Hist> {
+/// - иначе режем строки на куски (row-parallel) с переиспользованием скретч-арены.
+fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, gh: &[(i32, i32)], jobs: &[&[u32]]) -> Vec<Hist> {
     let total: usize = jobs.iter().map(|j| j.len()).sum();
     let max_job = jobs.iter().map(|j| j.len()).max().unwrap_or(0);
+    if c.d >= 24 && (1024..=65536).contains(&total) && c.bins.n_bins.iter().all(|&b| b <= 256) {
+        let n = gh.len();
+        let tn = threads().min(jobs.len() * c.d);
+        if tn > 1 {
+            let mut out: Vec<Hist> = (0..jobs.len()).map(|_| vec![(0, 0); c.bins.total]).collect();
+            type FeatTask<'a> = (usize, usize, std::sync::Mutex<&'a mut [(i32, i32)]>);
+            let mut tasks: Vec<FeatTask<'_>> = Vec::with_capacity(jobs.len() * c.d);
+            for (job_idx, hist) in out.iter_mut().enumerate() {
+                let mut rest = hist.as_mut_slice();
+                for (f, &nb) in c.bins.n_bins.iter().enumerate() {
+                    let (head, tail) = rest.split_at_mut(nb);
+                    tasks.push((job_idx, f, std::sync::Mutex::new(head)));
+                    rest = tail;
+                }
+            }
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            pool.run(tn, &|_wid| {
+                loop {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((job_idx, f, dst_mtx)) = tasks.get(k) else { break };
+                    let col = &c.hist_x_col[f * n..(f + 1) * n];
+                    let mut dst = dst_mtx.lock().unwrap();
+                    histogram_col_into(col, gh, jobs[*job_idx], &mut dst);
+                }
+            });
+            drop(tasks);
+            return out;
+        }
+    }
     if jobs.len() >= 4 && total >= 2048 && max_job < 8192 {
         let tn = threads().min(jobs.len());
         if tn > 1 {
@@ -1355,7 +1440,7 @@ fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, g: &[i32], 
                 loop {
                     let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(&rows) = jobs.get(k) else { break };
-                    let hbuf = histogram(c.x_bin, c.d, c.bins, g, h, rows);
+                    let hbuf = histogram(c.x_bin, c.d, c.bins, gh, rows);
                     *slots[k].lock().unwrap() = hbuf;
                 }
             });
@@ -1364,7 +1449,7 @@ fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, g: &[i32], 
     }
     let t = threads().min(total / 2048).max(1);
     if t == 1 {
-        return jobs.iter().map(|j| histogram(c.x_bin, c.d, c.bins, g, h, j)).collect();
+        return jobs.iter().map(|j| histogram(c.x_bin, c.d, c.bins, gh, j)).collect();
     }
     let piece = (total / (t * 4)).max(1024);
     let tasks: Vec<(usize, &[u32])> =
@@ -1388,7 +1473,7 @@ fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, g: &[i32], 
                 used_flags[wid].store(true, std::sync::atomic::Ordering::Relaxed);
                 init = true;
             }
-            histogram_into(c.x_bin, c.d, c.bins, g, h, rows, &mut local[job]);
+            histogram_into(c.x_bin, c.d, c.bins, gh, rows, &mut local[job]);
         }
     });
     let mut out: Vec<Hist> = (0..jobs.len()).map(|_| vec![(0, 0); c.bins.total]).collect();
@@ -1410,6 +1495,7 @@ fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, g: &[i32], 
 /// Корзины примеров по строкам (для гистограмм) и по столбцам (для разбиения узла).
 struct Columns<'a> {
     x_bin: &'a [u8],
+    hist_x_col: &'a [u8],
     x_col: &'a [u8],
     d: usize,
     orig_d: usize,
@@ -1569,6 +1655,30 @@ impl EfbPlan {
         }
         out
     }
+
+    fn pack_cols(&self, x_col: &[u8], n: usize) -> Vec<u8> {
+        let d_eff = self.cols.len();
+        let mut out = vec![0u8; n * d_eff];
+        for (c_idx, col_def) in self.cols.iter().enumerate() {
+            let dst = &mut out[c_idx * n..(c_idx + 1) * n];
+            match col_def {
+                EfbCol::Single(f) => dst.copy_from_slice(&x_col[f * n..(f + 1) * n]),
+                EfbCol::Bundle(items) => {
+                    for it in items {
+                        let src = &x_col[it.orig_f * n..(it.orig_f + 1) * n];
+                        for (i, &b) in src.iter().enumerate() {
+                            let bu = b as usize;
+                            if bu != it.zero_bin {
+                                let mapped = it.b_off + if bu > it.zero_bin { bu - 1 } else { bu };
+                                dst[i] = mapped as u8;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
 }
 
 #[inline]
@@ -1584,7 +1694,7 @@ fn partition_node(
     default_left: bool,
 ) -> usize {
     let len = rows.len();
-    if len < 16384 {
+    if len < 65536 {
         let (mut m, mut k) = (0, 0);
         for t in 0..len {
             let i = rows[t];
@@ -1662,8 +1772,7 @@ fn grow(
     pool: &ThreadPool,
     hscratch: &HistScratch,
     c: &Columns,
-    g: &[i32],
-    h: &[i32],
+    gh: &[(i32, i32)],
     inv_g: f64,
     inv_h: f64,
     p: &Params,
@@ -1673,11 +1782,11 @@ fn grow(
     gain_by_feature: &mut [f64],
     pred: &mut [f32],
 ) -> Tree {
-    let (bins, n, len) = (c.bins, g.len(), rows.len());
+    let (bins, n, len) = (c.bins, gh.len(), rows.len());
     let leaf = |gs: f64, hs: f64| (-soft_thresh(gs, p.alpha as f64) / (hs + p.lambda as f64)) as f32 * p.learning_rate;
     let mut nodes = vec![Node::Leaf(0.0)];
     spare.resize(len, 0);
-    let root = histograms(pool, hscratch, c, g, h, &[&rows[..]]).pop().expect("one job");
+    let root = histograms(pool, hscratch, c, gh, &[&rows[..]]).pop().expect("one job");
     let add = |pred: &mut [f32], rows: &[u32], v: f32| rows.iter().for_each(|&i| pred[i as usize] += v);
     // (номер узла, отрезок rows, гистограмма)
     let mut frontier: Vec<(usize, usize, usize, Hist)> = vec![(0, 0, len, root)];
@@ -1758,7 +1867,7 @@ fn grow(
         }
         let small: Vec<&[u32]> =
             split.iter().map(|&(_, _, a, m, b, _, left)| if left { &rows[a..m] } else { &rows[m..b] }).collect();
-        let small = histograms(pool, hscratch, c, g, h, &small);
+        let small = histograms(pool, hscratch, c, gh, &small);
         frontier = Vec::new();
         for ((li, ri, a, m, b, mut hist, left), hs) in split.into_iter().zip(small) {
             for (pa, sb) in hist.iter_mut().zip(&hs) {
@@ -1786,8 +1895,7 @@ fn grow_symmetric(
     pool: &ThreadPool,
     hscratch: &HistScratch,
     c: &Columns,
-    g: &[i32],
-    h: &[i32],
+    gh: &[(i32, i32)],
     inv_g: f64,
     inv_h: f64,
     p: &Params,
@@ -1797,10 +1905,10 @@ fn grow_symmetric(
     gain_by_feature: &mut [f64],
     pred: &mut [f32],
 ) -> Tree {
-    let (bins, n, len) = (c.bins, g.len(), rows.len());
+    let (bins, n, len) = (c.bins, gh.len(), rows.len());
     let leaf = |gs: f64, hs: f64| (-soft_thresh(gs, p.alpha as f64) / (hs + p.lambda as f64)) as f32 * p.learning_rate;
     spare.resize(len, 0);
-    let root = histograms(pool, hscratch, c, g, h, &[&rows[..]]).pop().expect("one job");
+    let root = histograms(pool, hscratch, c, gh, &[&rows[..]]).pop().expect("one job");
     let mut frontier: Vec<(usize, usize, Hist)> = vec![(0, len, root)];
     let mut levels: Vec<SymSplit> = Vec::with_capacity(p.depth);
 
@@ -1819,7 +1927,7 @@ fn grow_symmetric(
         levels.push(SymSplit { feature: f, threshold: c.edges[f][bin], cat_mask: 0, default_left });
         let small: Vec<&[u32]> =
             split.iter().map(|&(a, m, b, _, left)| if left { &rows[a..m] } else { &rows[m..b] }).collect();
-        let small = histograms(pool, hscratch, c, g, h, &small);
+        let small = histograms(pool, hscratch, c, gh, &small);
         frontier = Vec::with_capacity(split.len() * 2);
         for ((a, m, b, mut hist, left), hs) in split.into_iter().zip(small) {
             for (pa, sb) in hist.iter_mut().zip(&hs) {
