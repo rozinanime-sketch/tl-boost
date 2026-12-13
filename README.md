@@ -7,14 +7,16 @@ Extracted from [tinyllm](https://github.com/rozinanime-sketch/tinyllm) as a stan
 ## Features
 
 * **Zero external dependencies:** builds in seconds on Linux, macOS, and Windows.
-* **Four objectives:**
+* **Five objectives:**
   * `Objective::Logistic` (binary classification)
   * `Objective::Regression` (MSE / L2)
-  * `Objective::Multiclass` (Softmax)
+  * `Objective::Huber` (Pseudo-Huber loss, outlier-resistant)
+  * `Objective::Multiclass` (Softmax with Friedman $(K-1)/K$ hessian and class-prior logits)
   * `Objective::LambdaRank` (group-wise Learning-to-Rank optimizing $\Delta\text{NDCG}$, with precomputed `IDCG`/discount tables)
-* **Histogram binning + LightGBM-style subtraction:** builds histograms only for the smaller child node (`parent - smaller_child`) with reusable scratch arena.
+* **Tree growth modes:** level-wise (`depth`), **leaf-wise** (`max_leaves`), and **symmetric / oblivious trees** (`symmetric: true`).
+* **Histogram binning + LightGBM-style subtraction + EFB:** builds histograms only for the smaller child node (`parent - smaller_child`) using fixed-point `i32` histograms, pre-allocated arena, and Exclusive Feature Bundling (`EFB`).
 * **Missing value (`NaN`) & categorical features:** learns optimal `default_left` direction and optimal subset splits (`g / (h + λ)` ordering) per split.
-* **Sample weights & regularization:** `TrainOptions { weights, categorical }`, L2 (`lambda`), L1 (`alpha` soft-thresholding), `min_split_gain` ($\gamma$), `min_child_hessian`, `subsample`, `colsample`, and **GOSS** (`goss_top`, `goss_other`).
+* **Sample weights & regularization:** `TrainOptions { weights, categorical }`, L2 (`lambda`), L1 (`alpha` soft-thresholding), `min_split_gain` ($\gamma$), `min_child_hessian`, `subsample`, `colsample`, **GOSS** (`goss_top`, `goss_other`), and **MVS** (`mvs: true`, `mvs_reg`).
 * **Python bindings (`py/`):** optional `PyO3` / `maturin` package (`pip install ./py`) keeping the core Rust crate 100% dependency-free.
 * **Early stopping:** `train_with_early_stopping` with validation dataset and `patience`.
 * **Deterministic multithreading:** `std::thread::scope` with fixed reduction order for bit-exact reproducibility by `seed`.
@@ -43,6 +45,27 @@ Measured on the same machine and datasets under matched settings (`8 threads`, `
 | **`tl-boost` (GOSS 0.2/0.1)** | **96.78%** | 0.0882 | 0.7 s |
 | `CatBoost` (default bins) | 96.5% | 0.0968 | 0.8 s |
 | `forust-ml 0.4.8` (pure Rust) | 96.53% | — | 1.80 s |
+
+### Reproducible Open-Dataset Benchmarks (`python py/bench_open.py`)
+
+Measured under matched settings (`8 threads`, `max_bin = 64`, `lr = 0.1`, `lambda = 1.0`):
+
+**California Housing (20,640 rows, 8 features, 5-fold CV, `Regression`, 300 trees, `depth = 5`):**
+
+| Engine | 5-fold RMSE | Train time (5 folds) | Predict time (5 folds) |
+|---|---|---|---|
+| **`tl-boost`** | **0.4613 ± 0.0115** | 1.13 s | **35.1 ms** |
+| `LightGBM` | 0.4615 ± 0.0116 | **0.51 s** | 48.8 ms |
+| `XGBoost` | 0.4619 ± 0.0112 | 1.85 s | **14.7 ms** |
+
+**Covertype (100,000 train / 25,000 test, 54 features, 7 classes, `Multiclass`, 100 trees):**
+
+| Engine | Accuracy | Logloss | Train time | Predict time |
+|---|---|---|---|---|
+| **`tl-boost` (`max_leaves = 31`, `depth = 0`)** | **83.80%** | **0.4014** | 3.35 s | 117.2 ms |
+| `LightGBM` (`max_depth = 5`, `num_leaves = 31`) | 81.19% | 0.4507 | **0.78 s** | 107.0 ms |
+| **`tl-boost` (`depth = 5`)** | 79.56% | 0.4840 | 2.08 s | 115.0 ms |
+| `XGBoost` (`depth = 5`) | 78.68% | 0.4970 | 1.71 s | **35.0 ms** |
 
 ## Quick Start
 
