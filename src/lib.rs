@@ -281,12 +281,17 @@ impl Tree {
         }
     }
 
-    /// 8-строчный ILP-обход дерева (работает как для чисто числовых, так и для категориальных сплитов).
+    /// 8-строчный ILP-обход дерева (с AVX2-ускорением на x86_64 и поддержкой категориальных сплитов).
     #[inline]
     fn predict_8(&self, xc: &[f32], d: usize) -> [f32; 8] {
         let r = |k: usize| &xc[k * d..(k + 1) * d];
         match self {
             Tree::Standard { nodes, cat_masks } => {
+                #[cfg(target_arch = "x86_64")]
+                if cat_masks.is_empty() && is_x86_feature_detected!("avx2") {
+                    // SAFETY: проверен `is_x86_feature_detected!("avx2")`, длины `xc >= 8 * d` гарантированы вызывающим.
+                    return unsafe { predict_8_avx2(nodes, xc, d) };
+                }
                 let mut idx = [0usize; 8];
                 if cat_masks.is_empty() {
                     loop {
@@ -330,6 +335,58 @@ impl Tree {
                 self.predict(r(0)), self.predict(r(1)), self.predict(r(2)), self.predict(r(3)),
                 self.predict(r(4)), self.predict(r(5)), self.predict(r(6)), self.predict(r(7)),
             ],
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn predict_8_avx2(nodes: &[Node], xc: &[f32], d: usize) -> [f32; 8] {
+    use std::arch::x86_64::*;
+    let mut idx = [0usize; 8];
+    let base = xc.as_ptr();
+    loop {
+        let ns = [
+            *nodes.get_unchecked(idx[0]),
+            *nodes.get_unchecked(idx[1]),
+            *nodes.get_unchecked(idx[2]),
+            *nodes.get_unchecked(idx[3]),
+            *nodes.get_unchecked(idx[4]),
+            *nodes.get_unchecked(idx[5]),
+            *nodes.get_unchecked(idx[6]),
+            *nodes.get_unchecked(idx[7]),
+        ];
+        if (ns[0].left | ns[1].left | ns[2].left | ns[3].left | ns[4].left | ns[5].left | ns[6].left | ns[7].left) == 0 {
+            return [ns[0].val(), ns[1].val(), ns[2].val(), ns[3].val(), ns[4].val(), ns[5].val(), ns[6].val(), ns[7].val()];
+        }
+        let thrs = _mm256_set_ps(
+            ns[7].val(), ns[6].val(), ns[5].val(), ns[4].val(),
+            ns[3].val(), ns[2].val(), ns[1].val(), ns[0].val(),
+        );
+        let vs = _mm256_set_ps(
+            *base.add(7 * d + ns[7].feature_idx()),
+            *base.add(6 * d + ns[6].feature_idx()),
+            *base.add(5 * d + ns[5].feature_idx()),
+            *base.add(4 * d + ns[4].feature_idx()),
+            *base.add(3 * d + ns[3].feature_idx()),
+            *base.add(2 * d + ns[2].feature_idx()),
+            *base.add(d + ns[1].feature_idx()),
+            *base.add(ns[0].feature_idx()),
+        );
+        let le = _mm256_movemask_ps(_mm256_cmp_ps(vs, thrs, _CMP_LE_OQ)) as u32;
+        let nan = _mm256_movemask_ps(_mm256_cmp_ps(vs, vs, _CMP_UNORD_Q)) as u32;
+        let mut go_left = le;
+        if nan != 0 {
+            for (k, &n) in ns.iter().enumerate() {
+                if ((nan >> k) & 1) != 0 && n.default_left() {
+                    go_left |= 1 << k;
+                }
+            }
+        }
+        for (k, &n) in ns.iter().enumerate() {
+            if n.left != 0 {
+                idx[k] = if ((go_left >> k) & 1) != 0 { n.left } else { n.right } as usize;
+            }
         }
     }
 }
@@ -2549,22 +2606,59 @@ fn soft_thresh(g: f64, alpha: f64) -> f64 {
     }
 }
 
-/// Лучшее разбиение узла по его гистограмме: (признак, корзина, cat_mask, default_left, выигрыш).
+/// Лучшее разбиение узла по его гистограмме (при `orig_d >= 32` и `bins >= 2048` параллелится по признакам).
 fn best_split(
     ctx: &TreeCtx<'_>,
     hist: &[(f64, f64)],
     gt: f64,
     ht: f64,
 ) -> Option<(usize, usize, u128, bool, f64)> {
+    let (c, p) = (ctx.c, ctx.p);
+    let (lambda, alpha) = (p.lambda as f64, p.alpha as f64);
+    let gt_s = soft_thresh(gt, alpha);
+    let parent = gt_s * gt_s / (ht + lambda);
+    if c.orig_d >= 32 && c.bins.total >= 2048 {
+        let tn = threads().min(c.orig_d / 8).max(1);
+        if tn > 1 {
+            let chunk = c.orig_d.div_ceil(tn);
+            type SplitSlot = std::sync::Mutex<Option<(usize, usize, u128, bool, f64)>>;
+            let slots: Vec<SplitSlot> = (0..tn).map(|_| std::sync::Mutex::new(None)).collect();
+            ctx.pool.run(tn, &|wid| {
+                let f0 = wid * chunk;
+                let f1 = (f0 + chunk).min(c.orig_d);
+                if f0 < f1 {
+                    *slots[wid].lock().unwrap() = best_split_range(ctx, hist, gt, ht, parent, f0..f1);
+                }
+            });
+            let mut best: Option<(usize, usize, u128, bool, f64)> = None;
+            for s in slots {
+                if let Some(cand) = s.into_inner().unwrap() {
+                    if best.is_none_or(|b| cand.4 > b.4 || (cand.4 == b.4 && cand.0 < b.0)) {
+                        best = Some(cand);
+                    }
+                }
+            }
+            return best;
+        }
+    }
+    best_split_range(ctx, hist, gt, ht, parent, 0..c.orig_d)
+}
+
+fn best_split_range(
+    ctx: &TreeCtx<'_>,
+    hist: &[(f64, f64)],
+    gt: f64,
+    ht: f64,
+    parent: f64,
+    range: std::ops::Range<usize>,
+) -> Option<(usize, usize, u128, bool, f64)> {
     let (c, p, features) = (ctx.c, ctx.p, ctx.features);
     let bins = c.bins;
     let (lambda, alpha, gamma) = (p.lambda as f64, p.alpha as f64, p.min_split_gain as f64);
     let min_h = p.min_child_hessian as f64;
-    let gt_s = soft_thresh(gt, alpha);
-    let parent = gt_s * gt_s / (ht + lambda);
     let mut best: Option<(usize, usize, u128, bool, f64)> = None;
     let mut cat_order: Vec<(usize, f64, f64, f64)> = Vec::new();
-    for f in 0..c.orig_d {
+    for f in range {
         let nb = c.orig_n_bins[f];
         // nb - 1 — корзина NaN, поэтому для сплита нужно минимум 2 обычных корзины (nb >= 3)
         if nb < 3 || !features[f] {
