@@ -78,7 +78,7 @@ pub struct Params {
     pub subsample: f32,
     /// Доля признаков, среди которых ищется разбиение у каждого дерева; 1 — все.
     pub colsample: f32,
-    /// GOSS: доля строк (или групп) с наибольшим |g|, оставляемых целиком (1.0 — выключен).
+    /// GOSS: доля строк (или групп) с наибольшим |g|, оставляемых целиком (1.0 — выключен; для single-output задач, не Multiclass).
     pub goss_top: f32,
     /// GOSS: доля остальных строк (или групп), домножаемых на (1 - goss_top) / goss_other.
     pub goss_other: f32,
@@ -90,8 +90,9 @@ pub struct Params {
     /// Симметричные деревья (Oblivious Trees, как в CatBoost): один сплит на весь уровень,
     /// branchless инференс по булевой битовой маске.
     pub symmetric: bool,
-    /// MVS (Minimal Variance Sampling): при `subsample < 1.0` сэмплирует строки с вероятностью
-    /// пропорциональной `sqrt(g^2 + mvs_reg * h^2)` и весом `1 / p` (теоретически минимальная дисперсия).
+    /// MVS (Minimal Variance Sampling): при `subsample < 1.0` (для single-output задач, не Multiclass)
+    /// сэмплирует строки с вероятностью `p = max(min(1, s / tau), 0.05)` (где `s = sqrt(g^2 + mvs_reg * h^2)`)
+    /// и весом `1 / p` (ограничение `p >= 0.05` / вес `<= 20x` защищает от численной нестабильности).
     pub mvs: bool,
     /// Коэффициент регуляризации μ при гессиане в MVS (`sqrt(g^2 + μ * h^2)`).
     pub mvs_reg: f32,
@@ -124,31 +125,50 @@ impl Default for Params {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+union NodeVal {
+    threshold_or_leaf: f32,
+    cat_idx: u32,
+}
+
 /// Компактный 16-байтовый узел дерева (4 узла на 64B кэш-линию).
-/// `left == 0` означает лист со значением `val`; иначе `feature` хранит индекс (биты 0..30),
-/// `is_cat` (бит 30) и `default_left` (бит 31).
-#[derive(Clone, Copy, Debug)]
+/// `left == 0` означает лист со значением `payload.threshold_or_leaf`; иначе `feature` хранит
+/// индекс (биты 0..30), `is_cat` (бит 30) и `default_left` (бит 31).
+#[derive(Clone, Copy)]
 struct Node {
-    val: f32,
+    payload: NodeVal,
     feature: u32,
     left: u32,
     right: u32,
 }
 
+impl std::fmt::Debug for Node {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_leaf() {
+            f.debug_tuple("Leaf").field(&self.val()).finish()
+        } else if self.is_cat() {
+            f.debug_struct("CatSplit").field("feature", &self.feature_idx()).field("cat_idx", &self.cat_idx()).finish()
+        } else {
+            f.debug_struct("Split").field("feature", &self.feature_idx()).field("threshold", &self.val()).finish()
+        }
+    }
+}
+
 impl Node {
     #[inline]
     fn leaf(v: f32) -> Self {
-        Node { val: v, feature: 0, left: 0, right: 0 }
+        Node { payload: NodeVal { threshold_or_leaf: v }, feature: 0, left: 0, right: 0 }
     }
 
     #[inline]
     fn split(feature: usize, threshold: f32, cat_idx: Option<usize>, left: usize, right: usize, default_left: bool) -> Self {
-        let (val, cat_bit) = match cat_idx {
-            Some(ci) => (f32::from_bits(ci as u32), 1u32 << 30),
-            None => (threshold, 0),
+        let (payload, cat_bit) = match cat_idx {
+            Some(ci) => (NodeVal { cat_idx: ci as u32 }, 1u32 << 30),
+            None => (NodeVal { threshold_or_leaf: threshold }, 0),
         };
         let def_bit = if default_left { 1u32 << 31 } else { 0 };
-        Node { val, feature: (feature as u32) | cat_bit | def_bit, left: left as u32, right: right as u32 }
+        Node { payload, feature: (feature as u32) | cat_bit | def_bit, left: left as u32, right: right as u32 }
     }
 
     #[inline]
@@ -169,6 +189,22 @@ impl Node {
     #[inline]
     fn default_left(self) -> bool {
         (self.feature >> 31) != 0
+    }
+
+    /// Значение листа или числовой порог сплита (не вызывать для категориальных узлов).
+    #[inline]
+    fn val(self) -> f32 {
+        debug_assert!(!self.is_cat());
+        // SAFETY: `threshold_or_leaf` всегда инициализировано для листьев и числовых сплитов.
+        unsafe { self.payload.threshold_or_leaf }
+    }
+
+    /// Индекс в `cat_masks` (только для категориальных узлов).
+    #[inline]
+    fn cat_idx(self) -> usize {
+        debug_assert!(self.is_cat());
+        // SAFETY: `cat_idx` всегда инициализировано когда установлен бит `is_cat`.
+        unsafe { self.payload.cat_idx as usize }
     }
 }
 
@@ -212,23 +248,23 @@ impl Tree {
                     loop {
                         let n = nodes[i];
                         if n.left == 0 {
-                            return n.val;
+                            return n.val();
                         }
-                        let v = row[(n.feature & 0x3fff_ffff) as usize];
-                        let go_left = if v.is_nan() { (n.feature >> 31) != 0 } else { v <= n.val };
+                        let v = row[n.feature_idx()];
+                        let go_left = if v.is_nan() { n.default_left() } else { v <= n.val() };
                         i = if go_left { n.left } else { n.right } as usize;
                     }
                 }
                 loop {
                     let n = nodes[i];
                     if n.is_leaf() {
-                        return n.val;
+                        return n.val();
                     }
                     let v = row[n.feature_idx()];
                     let (thr, mask) = if n.is_cat() {
-                        (0.0, cat_masks[n.val.to_bits() as usize])
+                        (0.0, cat_masks[n.cat_idx()])
                     } else {
-                        (n.val, 0)
+                        (n.val(), 0)
                     };
                     let go_left = split_go_left(v, thr, mask, n.default_left());
                     i = if go_left { n.left } else { n.right } as usize;
@@ -245,35 +281,56 @@ impl Tree {
         }
     }
 
+    /// 8-строчный ILP-обход дерева (работает как для чисто числовых, так и для категориальных сплитов).
     #[inline]
     fn predict_8(&self, xc: &[f32], d: usize) -> [f32; 8] {
         let r = |k: usize| &xc[k * d..(k + 1) * d];
-        if let Tree::Standard { nodes, cat_masks } = self {
-            if cat_masks.is_empty() {
+        match self {
+            Tree::Standard { nodes, cat_masks } => {
                 let mut idx = [0usize; 8];
+                if cat_masks.is_empty() {
+                    loop {
+                        let ns = [
+                            nodes[idx[0]], nodes[idx[1]], nodes[idx[2]], nodes[idx[3]],
+                            nodes[idx[4]], nodes[idx[5]], nodes[idx[6]], nodes[idx[7]],
+                        ];
+                        if (ns[0].left | ns[1].left | ns[2].left | ns[3].left | ns[4].left | ns[5].left | ns[6].left | ns[7].left) == 0 {
+                            return [ns[0].val(), ns[1].val(), ns[2].val(), ns[3].val(), ns[4].val(), ns[5].val(), ns[6].val(), ns[7].val()];
+                        }
+                        for k in 0..8 {
+                            let n = ns[k];
+                            if n.left != 0 {
+                                let v = r(k)[n.feature_idx()];
+                                let go_left = if v.is_nan() { n.default_left() } else { v <= n.val() };
+                                idx[k] = if go_left { n.left as usize } else { n.right as usize };
+                            }
+                        }
+                    }
+                }
                 loop {
                     let ns = [
                         nodes[idx[0]], nodes[idx[1]], nodes[idx[2]], nodes[idx[3]],
                         nodes[idx[4]], nodes[idx[5]], nodes[idx[6]], nodes[idx[7]],
                     ];
                     if (ns[0].left | ns[1].left | ns[2].left | ns[3].left | ns[4].left | ns[5].left | ns[6].left | ns[7].left) == 0 {
-                        return [ns[0].val, ns[1].val, ns[2].val, ns[3].val, ns[4].val, ns[5].val, ns[6].val, ns[7].val];
+                        return [ns[0].val(), ns[1].val(), ns[2].val(), ns[3].val(), ns[4].val(), ns[5].val(), ns[6].val(), ns[7].val()];
                     }
                     for k in 0..8 {
                         let n = ns[k];
                         if n.left != 0 {
-                            let v = r(k)[(n.feature & 0x3fff_ffff) as usize];
-                            let go_left = if v.is_nan() { (n.feature >> 31) != 0 } else { v <= n.val };
+                            let v = r(k)[n.feature_idx()];
+                            let (thr, mask) = if n.is_cat() { (0.0, cat_masks[n.cat_idx()]) } else { (n.val(), 0) };
+                            let go_left = split_go_left(v, thr, mask, n.default_left());
                             idx[k] = if go_left { n.left as usize } else { n.right as usize };
                         }
                     }
                 }
             }
+            Tree::Symmetric { .. } => [
+                self.predict(r(0)), self.predict(r(1)), self.predict(r(2)), self.predict(r(3)),
+                self.predict(r(4)), self.predict(r(5)), self.predict(r(6)), self.predict(r(7)),
+            ],
         }
-        [
-            self.predict(r(0)), self.predict(r(1)), self.predict(r(2)), self.predict(r(3)),
-            self.predict(r(4)), self.predict(r(5)), self.predict(r(6)), self.predict(r(7)),
-        ]
     }
 }
 
@@ -516,12 +573,12 @@ impl Model {
                         .iter()
                         .map(|&n| {
                             if n.is_leaf() {
-                                format!("L{}", n.val)
+                                format!("L{}", n.val())
                             } else if n.is_cat() {
-                                let mask = cat_masks[n.val.to_bits() as usize];
+                                let mask = cat_masks[n.cat_idx()];
                                 format!("C{},{mask},{},{},{}", n.feature_idx(), n.left, n.right, n.default_left() as u8)
                             } else {
-                                format!("S{},{},{},{},{}", n.feature_idx(), n.val, n.left, n.right, n.default_left() as u8)
+                                format!("S{},{},{},{},{}", n.feature_idx(), n.val(), n.left, n.right, n.default_left() as u8)
                             }
                         })
                         .collect();
@@ -1236,7 +1293,11 @@ fn train_inner(
             pred[i * n_classes..(i + 1) * n_classes].copy_from_slice(&class_base);
         }
     }
-    let (mut g, mut h) = (vec![0f32; n], vec![0f32; n]);
+    let (mut g, mut h) = if objective == Objective::LambdaRank {
+        (vec![0f32; n], vec![0f32; n])
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let mut trees = Vec::with_capacity(params.trees * n_classes);
     let mut gain_by_feature = vec![0f64; d];
     let mut rng = Rng::new(params.seed);
@@ -1359,26 +1420,22 @@ fn train_inner(
                     for i in 0..n {
                         let p = sigmoid(pred[i]);
                         let w = if has_weights { options.weights[i] } else { 1.0 };
-                        g[i] = (p - data.y[i]) * w;
-                        h[i] = (p * (1.0 - p)).max(1e-6) * w;
+                        gh[i] = ((p - data.y[i]) * w, (p * (1.0 - p)).max(1e-6) * w);
                     }
                 }
                 Objective::LambdaRank => {
                     g.fill(0.0);
                     h.fill(0.0);
                     lambdarank_grads(&pool, &pred, &data.y, &data.groups, rank_tables.as_ref().unwrap(), &mut g, &mut h);
-                    if has_weights {
-                        for i in 0..n {
-                            g[i] *= options.weights[i];
-                            h[i] *= options.weights[i];
-                        }
+                    for i in 0..n {
+                        let w = if has_weights { options.weights[i] } else { 1.0 };
+                        gh[i] = (g[i] * w, h[i] * w);
                     }
                 }
                 Objective::Regression => {
                     for i in 0..n {
                         let w = if has_weights { options.weights[i] } else { 1.0 };
-                        g[i] = (pred[i] - data.y[i]) * w;
-                        h[i] = w.max(1e-6);
+                        gh[i] = ((pred[i] - data.y[i]) * w, w.max(1e-6));
                     }
                 }
                 Objective::Huber => {
@@ -1388,8 +1445,7 @@ fn train_inner(
                         let r = pred[i] - data.y[i];
                         let q = 1.0 + (r / delta).powi(2);
                         let qs = q.sqrt();
-                        g[i] = (r / qs) * w;
-                        h[i] = (1.0 / (q * qs)).max(1e-6) * w;
+                        gh[i] = ((r / qs) * w, (1.0 / (q * qs)).max(1e-6) * w);
                     }
                 }
                 Objective::Multiclass => unreachable!(),
@@ -1401,7 +1457,7 @@ fn train_inner(
                 let other_rate = params.goss_other.clamp(1e-4, 1.0);
                 let weight = (1.0 - params.goss_top) / other_rate;
                 for (u, &(a, b)) in units.iter().enumerate() {
-                    unit_scores[u] = g[a..b].iter().map(|v| v.abs()).sum();
+                    unit_scores[u] = gh[a..b].iter().map(|v| v.0.abs()).sum();
                 }
                 unit_order.select_nth_unstable_by(top_k - 1, |&u1, &u2| unit_scores[u2].total_cmp(&unit_scores[u1]));
                 for &u in &unit_order[..top_k] {
@@ -1413,9 +1469,9 @@ fn train_inner(
                     if rng.next() < other_rate {
                         let (a, b) = units[u];
                         in_sample[a..b].fill(true);
-                        for i in a..b {
-                            g[i] *= weight;
-                            h[i] *= weight;
+                        for slot in &mut gh[a..b] {
+                            slot.0 *= weight;
+                            slot.1 *= weight;
                         }
                         rows.extend(a as u32..b as u32);
                     }
@@ -1427,7 +1483,7 @@ fn train_inner(
                 let mut sum_s = 0.0f32;
                 let mut max_s = 0.0f32;
                 for (u, &(a, b)) in units.iter().enumerate() {
-                    let s: f32 = g[a..b].iter().zip(&h[a..b]).map(|(&gv, &hv)| (gv * gv + mu * hv * hv).sqrt()).sum();
+                    let s: f32 = gh[a..b].iter().map(|&(gv, hv)| (gv * gv + mu * hv * hv).sqrt()).sum();
                     unit_scores[u] = s;
                     sum_s += s;
                     max_s = max_s.max(s);
@@ -1461,9 +1517,9 @@ fn train_inner(
                             if rng.next() < p {
                                 let w = 1.0 / p;
                                 in_sample[a..b].fill(true);
-                                for i in a..b {
-                                    g[i] *= w;
-                                    h[i] *= w;
+                                for slot in &mut gh[a..b] {
+                                    slot.0 *= w;
+                                    slot.1 *= w;
                                 }
                                 rows.extend(a as u32..b as u32);
                             }
@@ -1480,9 +1536,6 @@ fn train_inner(
                 }
             } else {
                 rows.extend(0..n as u32);
-            }
-            for ((&gv, &hv), dst) in g.iter().zip(h.iter()).zip(gh.iter_mut()) {
-                *dst = (gv, hv);
             }
             let ctx = TreeCtx { pool: &pool, hscratch: &hscratch, c: &cols, gh: &gh, p: params, features: &features };
             let tree = grow_tree(&ctx, &mut rows, &mut spare, &mut gain_by_feature, &mut pred);

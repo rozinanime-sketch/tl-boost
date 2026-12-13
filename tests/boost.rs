@@ -218,7 +218,11 @@ fn categorical_split_and_sample_weights_work() {
     let acc = (0..te.n()).filter(|&i| (m.probability(te.row(i)) > 0.5) == (te.y[i] > 0.5)).count() as f32 / te.n() as f32;
     assert!(acc > 0.98, "categorical acc {acc}");
 
+    let batch = m.predict_batch(&te.x, te.d);
     let back = Model::load(&m.save()).unwrap();
+    for (i, &b) in batch.iter().enumerate() {
+        assert!((b - m.predict(te.row(i))).abs() < 1e-5, "batch mismatch at {i}");
+    }
     for i in 0..20 {
         assert_eq!(back.predict(te.row(i)), m.predict(te.row(i)));
     }
