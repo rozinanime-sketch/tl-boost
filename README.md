@@ -48,24 +48,28 @@ Measured on the same machine and datasets under matched settings (`8 threads`, `
 
 ### Reproducible Open-Dataset Benchmarks (`python py/bench_open.py`)
 
-Measured under matched settings (`8 threads`, `max_bin = 64`, `lr = 0.1`, `lambda = 1.0`):
+**Environment:** AMD Ryzen 5 5600H (6C/12T, 8 threads used), 7.2 GiB RAM, Linux 7.3.8, `rustc 1.100.1`, `lightgbm 4.7.0`, `xgboost 3.4.1`, `scikit-learn 1.10.0`, `numpy 2.5.5`.  
+Measured under matched settings (`8 threads`, `max_bin = 64`, `lr = 0.1`, `lambda = 1.0`).
+
+**Trade-off summary:** On medium tabular datasets (20k–100k rows), `LightGBM` is **2–3× faster** to train (`0.51 s`–`1.08 s` vs `1.13 s`–`3.44 s`) thanks to its C++ / OpenMP runtime. `tl-boost` trades that medium-scale training speed for **zero external dependencies in pure Rust**, matching `LightGBM` on large 264k-row `LambdaRank` (`1.8 s`) and outperforming `XGBoost` in accuracy on both `California Housing` and `Covertype`.
 
 **California Housing (20,640 rows, 8 features, 5-fold CV, `Regression`, 300 trees, `depth = 5`):**
 
 | Engine | 5-fold RMSE | Train time (5 folds) | Predict time (5 folds) |
 |---|---|---|---|
-| **`tl-boost`** | **0.4613 ± 0.0115** | 1.13 s | **35.1 ms** |
-| `LightGBM` | 0.4615 ± 0.0116 | **0.51 s** | 48.8 ms |
+| **`tl-boost`** | **0.4613 ± 0.0115** | 1.13 s | **34.1 ms** |
+| `LightGBM` | 0.4615 ± 0.0116 | **0.51 s** | 49.1 ms |
 | `XGBoost` | 0.4619 ± 0.0112 | 1.85 s | **14.7 ms** |
 
 **Covertype (100,000 train / 25,000 test, 54 features, 7 classes, `Multiclass`, 100 trees):**
 
-| Engine | Accuracy | Logloss | Train time | Predict time |
+| Engine & growth settings | Accuracy | Logloss | Train time | Predict time |
 |---|---|---|---|---|
-| **`tl-boost` (`max_leaves = 31`, `depth = 0`)** | **83.80%** | **0.4014** | 3.35 s | 117.2 ms |
-| `LightGBM` (`max_depth = 5`, `num_leaves = 31`) | 81.19% | 0.4507 | **0.78 s** | 107.0 ms |
-| **`tl-boost` (`depth = 5`)** | 79.56% | 0.4840 | 2.08 s | 115.0 ms |
-| `XGBoost` (`depth = 5`) | 78.68% | 0.4970 | 1.71 s | **35.0 ms** |
+| `LightGBM` (`num_leaves = 31`, `max_depth = -1`) | **85.24%** | **0.3703** | **1.08 s** | 107.2 ms |
+| **`tl-boost` (`max_leaves = 31`, `depth = 0`)** | 83.80% | 0.4014 | 3.44 s | 126.5 ms |
+| `LightGBM` (`num_leaves = 31`, `max_depth = 5`) | 81.19% | 0.4507 | **0.82 s** | 110.0 ms |
+| **`tl-boost` (`depth = 5`)** | 79.56% | 0.4840 | 2.09 s | 118.8 ms |
+| `XGBoost` (`max_depth = 5`) | 78.68% | 0.4970 | 1.90 s | **35.1 ms** |
 
 ## Quick Start
 

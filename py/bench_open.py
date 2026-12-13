@@ -76,7 +76,7 @@ def bench_covtype():
     )
     trees, depth, lr, bins, threads = 100, 5, 0.1, 64, 8
 
-    for name in ("tl-boost", "tl-boost-lw", "LightGBM", "XGBoost"):
+    for name in ("tl-boost", "tl-boost-lw", "LightGBM", "LightGBM-lw", "XGBoost"):
         t0 = time.perf_counter()
         if name in ("tl-boost", "tl-boost-lw"):
             X_tr_c = np.ascontiguousarray(X_tr, dtype=np.float32)
@@ -95,9 +95,11 @@ def bench_covtype():
             probs = np.array(m.predict_proba(X_te_c), dtype=np.float64)
             probs /= probs.sum(axis=1, keepdims=True)
             pred_t = time.perf_counter() - t1
-        elif name == "LightGBM":
+        elif name in ("LightGBM", "LightGBM-lw"):
             m = lgb.LGBMClassifier(
-                n_estimators=trees, max_depth=depth, num_leaves=31,
+                n_estimators=trees,
+                max_depth=depth if name == "LightGBM" else -1,
+                num_leaves=31,
                 learning_rate=lr, reg_lambda=1.0, max_bin=bins,
                 n_jobs=threads, random_state=42, verbosity=-1,
             )
