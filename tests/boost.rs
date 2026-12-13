@@ -316,3 +316,14 @@ fn mvs_sampling() {
     let ndcg = ndcg_at(&scores, &rte.y, &rte.groups, 1);
     assert!(ndcg > 0.8, "mvs ndcg {ndcg}");
 }
+
+#[test]
+fn leafwise_learns_xor_and_roundtrips() {
+    let (tr, te) = (xor(2000, 31), xor(500, 32));
+    let p = Params { trees: 60, depth: 0, max_leaves: 15, ..Params::default() };
+    let m = train(&tr, Objective::Logistic, &p, &["a", "b", "noise"]);
+    let acc = (0..te.n()).filter(|&i| (m.probability(te.row(i)) > 0.5) == (te.y[i] > 0.5)).count() as f32 / te.n() as f32;
+    assert!(acc > 0.94, "leafwise accuracy {acc}");
+    let back = Model::load(&m.save()).unwrap();
+    assert_eq!(back.probability(te.row(0)), m.probability(te.row(0)));
+}

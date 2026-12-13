@@ -78,6 +78,7 @@ impl TLBooster {
         colsample = 1.0,
         goss_top = 1.0,
         goss_other = 1.0,
+        max_leaves = 0,
         seed = 1
     ))]
     #[allow(clippy::too_many_arguments)]
@@ -95,6 +96,7 @@ impl TLBooster {
         colsample: f32,
         goss_top: f32,
         goss_other: f32,
+        max_leaves: usize,
         seed: u64,
     ) -> PyResult<Self> {
         let obj = parse_objective(objective)?;
@@ -111,6 +113,7 @@ impl TLBooster {
             colsample,
             goss_top,
             goss_other,
+            max_leaves,
             seed,
             ..Params::default()
         };

@@ -84,6 +84,9 @@ pub struct Params {
     pub goss_other: f32,
     /// Порог δ для Pseudo-Huber loss (при Objective::Huber).
     pub huber_delta: f32,
+    /// Leaf-wise рост (как в LightGBM): при `max_leaves >= 2` на каждом шаге делится лист с
+    /// максимальным выигрышем (до `max_leaves` листьев); `depth == 0` снимает ограничение глубины.
+    pub max_leaves: usize,
     /// Симметричные деревья (Oblivious Trees, как в CatBoost): один сплит на весь уровень,
     /// branchless инференс по булевой битовой маске.
     pub symmetric: bool,
@@ -112,6 +115,7 @@ impl Default for Params {
             goss_top: 1.0,
             goss_other: 1.0,
             huber_delta: 1.0,
+            max_leaves: 0,
             symmetric: false,
             mvs: false,
             mvs_reg: 0.1,
@@ -1099,11 +1103,7 @@ fn train_inner(
                     rows.extend(0..n as u32);
                 }
                 let (inv_g, inv_h) = quantize_grads(&g, &h, &mut gh);
-                let tree = if params.symmetric {
-                    grow_symmetric(&pool, &hscratch, &cols, &gh, inv_g, inv_h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut class_pred)
-                } else {
-                    grow(&pool, &hscratch, &cols, &gh, inv_g, inv_h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut class_pred)
-                };
+                let tree = grow_tree(&pool, &hscratch, &cols, &gh, inv_g, inv_h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut class_pred);
                 if params.subsample < 1.0 {
                     for i in (0..n).filter(|&i| !in_sample[i]) {
                         class_pred[i] += tree.predict(data.row(i));
@@ -1243,11 +1243,7 @@ fn train_inner(
                 rows.extend(0..n as u32);
             }
             let (inv_g, inv_h) = quantize_grads(&g, &h, &mut gh);
-            let tree = if params.symmetric {
-                grow_symmetric(&pool, &hscratch, &cols, &gh, inv_g, inv_h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut pred)
-            } else {
-                grow(&pool, &hscratch, &cols, &gh, inv_g, inv_h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut pred)
-            };
+            let tree = grow_tree(&pool, &hscratch, &cols, &gh, inv_g, inv_h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut pred);
             // строки вне подвыборки — обычным проходом по дереву (для больших данных — параллельно)
             if use_goss || use_mvs || params.subsample < 1.0 {
                 if n >= 8192 {
@@ -1351,16 +1347,31 @@ fn quantize_grads(g: &[f32], h: &[f32], gh: &mut [(i32, i32)]) -> (f64, f64) {
     (1.0 / scale_g as f64, 1.0 / scale_h as f64)
 }
 
-/// Скретч-арена гистограмм для всех потоков (создаётся один раз на `train`).
+/// Скретч-арена гистограмм для всех потоков и переиспользования буферов `Hist` (создаётся один раз на `train`).
 struct HistScratch {
     per_thread: Vec<std::sync::Mutex<Vec<Hist>>>,
+    free_hists: std::sync::Mutex<Vec<Hist>>,
     bins_total: usize,
 }
 
 impl HistScratch {
     fn new(n_threads: usize, bins_total: usize) -> Self {
         let per_thread = (0..n_threads).map(|_| std::sync::Mutex::new(Vec::new())).collect();
-        HistScratch { per_thread, bins_total }
+        HistScratch { per_thread, free_hists: std::sync::Mutex::new(Vec::new()), bins_total }
+    }
+
+    fn take(&self, zero: bool) -> Hist {
+        if let Some(mut h) = self.free_hists.lock().unwrap().pop() {
+            if zero {
+                h.fill((0, 0));
+            }
+            return h;
+        }
+        vec![(0, 0); self.bins_total]
+    }
+
+    fn put(&self, h: Hist) {
+        self.free_hists.lock().unwrap().push(h);
     }
 }
 
@@ -1433,12 +1444,6 @@ fn histogram_col_into(col: &[u8], gh: &[(i32, i32)], rows: &[u32], out: &mut [(i
     }
 }
 
-fn histogram(x_bin: &[u8], d: usize, bins: &Bins, gh: &[(i32, i32)], rows: &[u32]) -> Hist {
-    let mut hist = vec![(0i32, 0i32); bins.total];
-    histogram_into(x_bin, d, bins, gh, rows, &mut hist);
-    hist
-}
-
 /// Гистограммы нескольких узлов сразу:
 /// - когда узлов мало и признаков много (`d >= 24`), строим по столбцам (feature-parallel) без слияния потоков;
 /// - когда узлов много (`jobs.len() >= 4`), распределяем целые узлы между потоками (node-parallel);
@@ -1450,7 +1455,7 @@ fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, gh: &[(i32,
         let n = gh.len();
         let tn = threads().min(jobs.len() * c.d);
         if tn > 1 {
-            let mut out: Vec<Hist> = (0..jobs.len()).map(|_| vec![(0, 0); c.bins.total]).collect();
+            let mut out: Vec<Hist> = (0..jobs.len()).map(|_| scratch.take(false)).collect();
             type FeatTask<'a> = (usize, usize, std::sync::Mutex<&'a mut [(i32, i32)]>);
             let mut tasks: Vec<FeatTask<'_>> = Vec::with_capacity(jobs.len() * c.d);
             for (job_idx, hist) in out.iter_mut().enumerate() {
@@ -1485,7 +1490,8 @@ fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, gh: &[(i32,
                 loop {
                     let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(&rows) = jobs.get(k) else { break };
-                    let hbuf = histogram(c.x_bin, c.d, c.bins, gh, rows);
+                    let mut hbuf = scratch.take(true);
+                    histogram_into(c.x_bin, c.d, c.bins, gh, rows, &mut hbuf);
                     *slots[k].lock().unwrap() = hbuf;
                 }
             });
@@ -1494,7 +1500,14 @@ fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, gh: &[(i32,
     }
     let t = threads().min(total / 2048).max(1);
     if t == 1 {
-        return jobs.iter().map(|j| histogram(c.x_bin, c.d, c.bins, gh, j)).collect();
+        return jobs
+            .iter()
+            .map(|j| {
+                let mut hbuf = scratch.take(true);
+                histogram_into(c.x_bin, c.d, c.bins, gh, j, &mut hbuf);
+                hbuf
+            })
+            .collect();
     }
     let piece = (total / (t * 4)).max(1024);
     let tasks: Vec<(usize, &[u32])> =
@@ -1521,7 +1534,7 @@ fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, gh: &[(i32,
             histogram_into(c.x_bin, c.d, c.bins, gh, rows, &mut local[job]);
         }
     });
-    let mut out: Vec<Hist> = (0..jobs.len()).map(|_| vec![(0, 0); c.bins.total]).collect();
+    let mut out: Vec<Hist> = (0..jobs.len()).map(|_| scratch.take(true)).collect();
     for (wid, flag) in used_flags.iter().enumerate() {
         if !flag.load(std::sync::atomic::Ordering::Relaxed) {
             continue;
@@ -1808,6 +1821,91 @@ fn partition_node(
     m
 }
 
+#[allow(clippy::too_many_arguments)]
+fn grow_tree(
+    pool: &ThreadPool,
+    hscratch: &HistScratch,
+    c: &Columns,
+    gh: &[(i32, i32)],
+    inv_g: f64,
+    inv_h: f64,
+    p: &Params,
+    rows: &mut [u32],
+    spare: &mut Vec<u32>,
+    features: &[bool],
+    gain_by_feature: &mut [f64],
+    pred: &mut [f32],
+) -> Tree {
+    if p.symmetric {
+        grow_symmetric(pool, hscratch, c, gh, inv_g, inv_h, p, rows, spare, features, gain_by_feature, pred)
+    } else if p.max_leaves >= 2 {
+        grow_leafwise(pool, hscratch, c, gh, inv_g, inv_h, p, rows, spare, features, gain_by_feature, pred)
+    } else {
+        grow(pool, hscratch, c, gh, inv_g, inv_h, p, rows, spare, features, gain_by_feature, pred)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn child_sums(
+    c: &Columns,
+    hist: &[(i32, i32)],
+    f: usize,
+    bin: usize,
+    cat_mask: u128,
+    default_left: bool,
+    gt: f64,
+    ht: f64,
+    inv_g: f64,
+    inv_h: f64,
+) -> (f64, f64) {
+    let bins = c.bins;
+    let nan_bin = c.orig_n_bins[f] - 1;
+    if let Some((col_idx, Some(item_idx))) = c.efb.map(|e| e.feat_to_col[f]) {
+        let EfbCol::Bundle(ref items) = c.efb.unwrap().cols[col_idx] else { unreachable!() };
+        let it = &items[item_idx];
+        let brow = &hist[bins.offset[col_idx]..bins.offset[col_idx] + bins.n_bins[col_idx]];
+        let nz_cnt = it.nb_orig - 2;
+        let (mut nz_g, mut nz_h) = (0i64, 0i64);
+        for &(bg, bh) in &brow[it.b_off..it.b_off + nz_cnt] {
+            nz_g += bg as i64;
+            nz_h += bh as i64;
+        }
+        let (zg, zh) = (gt - nz_g as f64 * inv_g, ht - nz_h as f64 * inv_h);
+        let (mut s0, mut s1) = (0.0f64, 0.0f64);
+        for ob in 0..=bin {
+            if ob == it.zero_bin {
+                s0 += zg;
+                s1 += zh;
+            } else {
+                let mapped = it.b_off + if ob > it.zero_bin { ob - 1 } else { ob };
+                s0 += brow[mapped].0 as f64 * inv_g;
+                s1 += brow[mapped].1 as f64 * inv_h;
+            }
+        }
+        (s0, s1)
+    } else {
+        let col_idx = c.efb.map_or(f, |e| e.feat_to_col[f].0);
+        let row = &hist[bins.offset[col_idx]..bins.offset[col_idx] + bins.n_bins[col_idx]];
+        let (mut c0, mut c1) = if cat_mask != 0 {
+            let (mut s0, mut s1) = (0i64, 0i64);
+            for (cb, &(cg, ch)) in row.iter().enumerate().take(nan_bin) {
+                if ((cat_mask >> (cb as u32)) & 1) != 0 {
+                    s0 += cg as i64;
+                    s1 += ch as i64;
+                }
+            }
+            (s0, s1)
+        } else {
+            row[..=bin].iter().fold((0i64, 0i64), |(a, b), c| (a + c.0 as i64, b + c.1 as i64))
+        };
+        if default_left {
+            c0 += row[nan_bin].0 as i64;
+            c1 += row[nan_bin].1 as i64;
+        }
+        (c0 as f64 * inv_g, c1 as f64 * inv_h)
+    }
+}
+
 /// Одно дерево по уровням: у каждого узла — свой отрезок общего списка строк и гистограмма
 /// (g, h) по корзинам. Гистограмму строим только меньшему ребёнку, у большего она — родитель
 /// минус меньший. Значение листа сразу прибавляется к `pred` его строк.
@@ -1845,6 +1943,7 @@ fn grow(
                 let v = leaf(gt, ht);
                 nodes[node] = Node::Leaf(v);
                 add(pred, &rows[a..b], v);
+                hscratch.put(hist);
                 continue;
             };
             gain_by_feature[f] += gain;
@@ -1853,50 +1952,7 @@ fn grow(
             let nan_bin = c.orig_n_bins[f] - 1;
             let m = a + partition_node(pool, &mut rows[a..b], spare, col, nan_bin, bin, cat_mask, default_left);
             // суммы детей — из гистограммы родителя по признаку разбиения
-            let (gl, hl) = if let Some((col_idx, Some(item_idx))) = c.efb.map(|e| e.feat_to_col[f]) {
-                let EfbCol::Bundle(ref items) = c.efb.unwrap().cols[col_idx] else { unreachable!() };
-                let it = &items[item_idx];
-                let brow = &hist[bins.offset[col_idx]..bins.offset[col_idx] + bins.n_bins[col_idx]];
-                let nz_cnt = it.nb_orig - 2;
-                let (mut nz_g, mut nz_h) = (0i64, 0i64);
-                for &(bg, bh) in &brow[it.b_off..it.b_off + nz_cnt] {
-                    nz_g += bg as i64;
-                    nz_h += bh as i64;
-                }
-                let (zg, zh) = (gt - nz_g as f64 * inv_g, ht - nz_h as f64 * inv_h);
-                let (mut s0, mut s1) = (0.0f64, 0.0f64);
-                for ob in 0..=bin {
-                    if ob == it.zero_bin {
-                        s0 += zg;
-                        s1 += zh;
-                    } else {
-                        let mapped = it.b_off + if ob > it.zero_bin { ob - 1 } else { ob };
-                        s0 += brow[mapped].0 as f64 * inv_g;
-                        s1 += brow[mapped].1 as f64 * inv_h;
-                    }
-                }
-                (s0, s1)
-            } else {
-                let col_idx = c.efb.map_or(f, |e| e.feat_to_col[f].0);
-                let row = &hist[bins.offset[col_idx]..bins.offset[col_idx] + bins.n_bins[col_idx]];
-                let (mut c0, mut c1) = if cat_mask != 0 {
-                    let (mut s0, mut s1) = (0i64, 0i64);
-                    for (cb, &(cg, ch)) in row.iter().enumerate().take(nan_bin) {
-                        if ((cat_mask >> (cb as u32)) & 1) != 0 {
-                            s0 += cg as i64;
-                            s1 += ch as i64;
-                        }
-                    }
-                    (s0, s1)
-                } else {
-                    row[..=bin].iter().fold((0i64, 0i64), |(a, b), c| (a + c.0 as i64, b + c.1 as i64))
-                };
-                if default_left {
-                    c0 += row[nan_bin].0 as i64;
-                    c1 += row[nan_bin].1 as i64;
-                }
-                (c0 as f64 * inv_g, c1 as f64 * inv_h)
-            };
+            let (gl, hl) = child_sums(c, &hist, f, bin, cat_mask, default_left, gt, ht, inv_g, inv_h);
             let (li, ri) = (nodes.len(), nodes.len() + 1);
             let (vl, vr) = (leaf(gl, hl), leaf(gt - gl, ht - hl));
             nodes.push(Node::Leaf(vl));
@@ -1906,6 +1962,7 @@ fn grow(
             if last {
                 add(pred, &rows[a..m], vl);
                 add(pred, &rows[m..b], vr);
+                hscratch.put(hist);
                 continue;
             }
             split.push((li, ri, a, m, b, hist, m - a <= b - m));
@@ -1930,6 +1987,129 @@ fn grow(
         let v = leaf(gt, ht);
         nodes[node] = Node::Leaf(v);
         add(pred, &rows[a..b], v);
+        hscratch.put(hist);
+    }
+    Tree::Standard { nodes }
+}
+
+struct LeafCand {
+    gain: f64,
+    node: usize,
+    a: usize,
+    b: usize,
+    depth: usize,
+    hist: Hist,
+    f: usize,
+    bin: usize,
+    cat_mask: u128,
+    default_left: bool,
+    gt: f64,
+    ht: f64,
+}
+
+impl PartialEq for LeafCand {
+    fn eq(&self, other: &Self) -> bool {
+        self.node == other.node
+    }
+}
+impl Eq for LeafCand {}
+impl PartialOrd for LeafCand {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for LeafCand {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.gain.total_cmp(&other.gain).then_with(|| other.node.cmp(&self.node))
+    }
+}
+
+/// Leaf-wise рост дерева (как в LightGBM): на каждом шаге делится лист с наибольшим `gain`
+/// до достижения `p.max_leaves` листьев (при `p.depth > 0` глубина также ограничена `p.depth`).
+#[allow(clippy::too_many_arguments)]
+fn grow_leafwise(
+    pool: &ThreadPool,
+    hscratch: &HistScratch,
+    c: &Columns,
+    gh: &[(i32, i32)],
+    inv_g: f64,
+    inv_h: f64,
+    p: &Params,
+    rows: &mut [u32],
+    spare: &mut Vec<u32>,
+    features: &[bool],
+    gain_by_feature: &mut [f64],
+    pred: &mut [f32],
+) -> Tree {
+    let (bins, n, len) = (c.bins, gh.len(), rows.len());
+    let leaf = |gs: f64, hs: f64| (-soft_thresh(gs, p.alpha as f64) / (hs + p.lambda as f64)) as f32 * p.learning_rate;
+    let add = |pred: &mut [f32], rows: &[u32], v: f32| rows.iter().for_each(|&i| pred[i as usize] += v);
+    let mut nodes = vec![Node::Leaf(0.0)];
+    spare.resize(len, 0);
+    let root = histograms(pool, hscratch, c, gh, &[&rows[..]]).pop().expect("one job");
+    let (gt0, ht0) = totals(bins, &root, inv_g, inv_h);
+    let mut heap = std::collections::BinaryHeap::new();
+    if let Some((f, bin, cat_mask, default_left, gain)) = best_split(c, &root, gt0, ht0, inv_g, inv_h, p, features) {
+        heap.push(LeafCand { gain, node: 0, a: 0, b: len, depth: 0, hist: root, f, bin, cat_mask, default_left, gt: gt0, ht: ht0 });
+    } else {
+        let v = leaf(gt0, ht0);
+        nodes[0] = Node::Leaf(v);
+        add(pred, rows, v);
+        hscratch.put(root);
+        return Tree::Standard { nodes };
+    }
+    let mut leaves_count = 1usize;
+    while leaves_count < p.max_leaves {
+        let Some(mut cand) = heap.pop() else { break };
+        gain_by_feature[cand.f] += cand.gain;
+        let col = &c.x_col[cand.f * n..(cand.f + 1) * n];
+        let nan_bin = c.orig_n_bins[cand.f] - 1;
+        let m = cand.a + partition_node(pool, &mut rows[cand.a..cand.b], spare, col, nan_bin, cand.bin, cand.cat_mask, cand.default_left);
+        let (li, ri) = (nodes.len(), nodes.len() + 1);
+        nodes.push(Node::Leaf(0.0));
+        nodes.push(Node::Leaf(0.0));
+        let threshold = if cand.cat_mask != 0 { 0.0 } else { c.edges[cand.f][cand.bin] };
+        nodes[cand.node] = Node::Split { feature: cand.f, threshold, cat_mask: cand.cat_mask, left: li, right: ri, default_left: cand.default_left };
+        leaves_count += 1;
+
+        let child_depth = cand.depth + 1;
+        let can_split_children = (p.depth == 0 || child_depth < p.depth) && leaves_count < p.max_leaves;
+        if !can_split_children {
+            let (gl, hl) = child_sums(c, &cand.hist, cand.f, cand.bin, cand.cat_mask, cand.default_left, cand.gt, cand.ht, inv_g, inv_h);
+            let (vl, vr) = (leaf(gl, hl), leaf(cand.gt - gl, cand.ht - hl));
+            nodes[li] = Node::Leaf(vl);
+            nodes[ri] = Node::Leaf(vr);
+            add(pred, &rows[cand.a..m], vl);
+            add(pred, &rows[m..cand.b], vr);
+            hscratch.put(cand.hist);
+            continue;
+        }
+
+        let left_smaller = m - cand.a <= cand.b - m;
+        let small_rows = if left_smaller { &rows[cand.a..m] } else { &rows[m..cand.b] };
+        let small_hist = histograms(pool, hscratch, c, gh, &[small_rows]).pop().expect("one job");
+        for (pa, sb) in cand.hist.iter_mut().zip(&small_hist) {
+            pa.0 -= sb.0;
+            pa.1 -= sb.1;
+        }
+        let (hl_, hr_) = if left_smaller { (small_hist, cand.hist) } else { (cand.hist, small_hist) };
+        for (cnode, ca, cb, chist) in [(li, cand.a, m, hl_), (ri, m, cand.b, hr_)] {
+            let (gt, ht) = totals(bins, &chist, inv_g, inv_h);
+            if let Some((f, bin, cat_mask, default_left, gain)) = best_split(c, &chist, gt, ht, inv_g, inv_h, p, features) {
+                heap.push(LeafCand { gain, node: cnode, a: ca, b: cb, depth: child_depth, hist: chist, f, bin, cat_mask, default_left, gt, ht });
+            } else {
+                let v = leaf(gt, ht);
+                nodes[cnode] = Node::Leaf(v);
+                add(pred, &rows[ca..cb], v);
+                hscratch.put(chist);
+            }
+        }
+    }
+    for cand in heap {
+        let v = leaf(cand.gt, cand.ht);
+        nodes[cand.node] = Node::Leaf(v);
+        add(pred, &rows[cand.a..cand.b], v);
+        hscratch.put(cand.hist);
     }
     Tree::Standard { nodes }
 }
@@ -1993,6 +2173,7 @@ fn grow_symmetric(
         for &i in &rows[a..b] {
             pred[i as usize] += v;
         }
+        hscratch.put(hist);
     }
     Tree::Symmetric { levels, leaves }
 }
