@@ -24,17 +24,18 @@ def bench_california_housing():
             X_te, y_te = X[te_idx], y[te_idx]
             t0 = time.perf_counter()
             if name == "tl-boost":
-                X_tr_l, y_tr_l = X_tr.tolist(), y_tr.tolist()
-                X_te_l = X_te.tolist()
+                X_tr_c = np.ascontiguousarray(X_tr, dtype=np.float32)
+                y_tr_c = np.ascontiguousarray(y_tr, dtype=np.float32)
+                X_te_c = np.ascontiguousarray(X_te, dtype=np.float32)
                 t0 = time.perf_counter()
                 m = tl_boost.TLBooster(
                     objective="regression", trees=trees, depth=depth,
                     learning_rate=lr, l2=1.0, bins=bins, seed=42,
                 )
-                m.fit(X_tr_l, y_tr_l)
+                m.fit(X_tr_c, y_tr_c)
                 train_t += time.perf_counter() - t0
                 t1 = time.perf_counter()
-                preds = np.array(m.predict(X_te_l), dtype=np.float32)
+                preds = np.array(m.predict(X_te_c), dtype=np.float32)
                 pred_t += time.perf_counter() - t1
             elif name == "LightGBM":
                 m = lgb.LGBMRegressor(
@@ -78,17 +79,18 @@ def bench_covtype():
     for name in ("tl-boost", "LightGBM", "XGBoost"):
         t0 = time.perf_counter()
         if name == "tl-boost":
-            X_tr_l, y_tr_l = X_tr.tolist(), y_tr.astype(np.float32).tolist()
-            X_te_l = X_te.tolist()
+            X_tr_c = np.ascontiguousarray(X_tr, dtype=np.float32)
+            y_tr_c = np.ascontiguousarray(y_tr, dtype=np.float32)
+            X_te_c = np.ascontiguousarray(X_te, dtype=np.float32)
             t0 = time.perf_counter()
             m = tl_boost.TLBooster(
                 objective="multiclass", trees=trees, depth=depth,
                 learning_rate=lr, l2=1.0, bins=bins, seed=42,
             )
-            m.fit(X_tr_l, y_tr_l)
+            m.fit(X_tr_c, y_tr_c)
             train_t = time.perf_counter() - t0
             t1 = time.perf_counter()
-            probs = np.array(m.predict_proba(X_te_l), dtype=np.float64)
+            probs = np.array(m.predict_proba(X_te_c), dtype=np.float64)
             pred_t = time.perf_counter() - t1
         elif name == "LightGBM":
             m = lgb.LGBMClassifier(

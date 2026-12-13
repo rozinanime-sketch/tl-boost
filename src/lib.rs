@@ -583,15 +583,17 @@ fn fast_sigmoid(x: f32) -> f32 {
 fn bin_edges(values: &mut Vec<f32>, bins: usize) -> Vec<f32> {
     values.retain(|v| !v.is_nan());
     values.sort_by(f32::total_cmp);
-    values.dedup();
-    if values.len() <= 1 {
+    if values.len() <= 1 || values[0] == *values.last().unwrap() {
         return Vec::new();
-    }
-    if values.len() <= bins {
-        return values.windows(2).map(|w| (w[0] + w[1]) / 2.0).collect();
     }
     let mut edges: Vec<f32> = (1..bins).map(|i| values[i * values.len() / bins]).collect();
     edges.dedup();
+    if edges.len() + 1 < bins {
+        values.dedup();
+        if values.len() <= bins {
+            return values.windows(2).map(|w| (w[0] + w[1]) / 2.0).collect();
+        }
+    }
     edges
 }
 
@@ -1401,7 +1403,7 @@ fn histogram(x_bin: &[u8], d: usize, bins: &Bins, gh: &[(i32, i32)], rows: &[u32
 fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, gh: &[(i32, i32)], jobs: &[&[u32]]) -> Vec<Hist> {
     let total: usize = jobs.iter().map(|j| j.len()).sum();
     let max_job = jobs.iter().map(|j| j.len()).max().unwrap_or(0);
-    if c.d >= 24 && (1024..=65536).contains(&total) && c.bins.n_bins.iter().all(|&b| b <= 256) {
+    if c.d >= 24 && (1024..=131072).contains(&total) && c.bins.n_bins.iter().all(|&b| b <= 256) {
         let n = gh.len();
         let tn = threads().min(jobs.len() * c.d);
         if tn > 1 {

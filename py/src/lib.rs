@@ -1,6 +1,46 @@
+use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use tl_boost::{train_with_options, Dataset, Model, Objective, Params, TrainOptions};
+
+fn extract_x(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<(Vec<f32>, usize)> {
+    if let Ok(buf) = PyBuffer::<f32>::get(obj) {
+        if buf.dimensions() == 2 && buf.is_c_contiguous() {
+            let shape = buf.shape();
+            let (n, d) = (shape[0], shape[1]);
+            if n == 0 || d == 0 {
+                return Err(PyValueError::new_err("x must be non-empty 2D array"));
+            }
+            let mut flat = vec![0.0f32; n * d];
+            buf.copy_to_slice(py, &mut flat)?;
+            return Ok((flat, d));
+        }
+    }
+    let rows: Vec<Vec<f32>> = obj.extract()?;
+    if rows.is_empty() {
+        return Err(PyValueError::new_err("x must be non-empty"));
+    }
+    let d = rows[0].len();
+    if d == 0 || rows.iter().any(|r| r.len() != d) {
+        return Err(PyValueError::new_err("all rows in x must have equal non-zero length"));
+    }
+    let mut flat = Vec::with_capacity(rows.len() * d);
+    for row in rows {
+        flat.extend_from_slice(&row);
+    }
+    Ok((flat, d))
+}
+
+fn extract_1d_f32(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
+    if let Ok(buf) = PyBuffer::<f32>::get(obj) {
+        if buf.dimensions() == 1 && buf.is_c_contiguous() {
+            let mut out = vec![0.0f32; buf.item_count()];
+            buf.copy_to_slice(py, &mut out)?;
+            return Ok(out);
+        }
+    }
+    obj.extract()
+}
 
 fn parse_objective(s: &str) -> PyResult<Objective> {
     match s.to_ascii_lowercase().as_str() {
@@ -83,30 +123,27 @@ impl TLBooster {
     }
 
     #[pyo3(signature = (x, y, groups = None, weights = None, categorical = None, feature_names = None))]
+    #[allow(clippy::too_many_arguments)]
     fn fit(
         &mut self,
-        x: Vec<Vec<f32>>,
-        y: Vec<f32>,
+        py: Python<'_>,
+        x: &Bound<'_, PyAny>,
+        y: &Bound<'_, PyAny>,
         groups: Option<Vec<usize>>,
         weights: Option<Vec<f32>>,
         categorical: Option<Vec<bool>>,
         feature_names: Option<Vec<String>>,
     ) -> PyResult<()> {
-        if x.is_empty() || x.len() != y.len() {
-            return Err(PyValueError::new_err("x and y must be non-empty and have the same length"));
-        }
-        let d = x[0].len();
-        if d == 0 || x.iter().any(|r| r.len() != d) {
-            return Err(PyValueError::new_err("all rows in x must have equal non-zero length"));
-        }
-        let mut flat = Vec::with_capacity(x.len() * d);
-        for row in x {
-            flat.extend_from_slice(&row);
+        let (flat, d) = extract_x(py, x)?;
+        let y_vec = extract_1d_f32(py, y)?;
+        let n = flat.len() / d;
+        if n != y_vec.len() {
+            return Err(PyValueError::new_err("x and y must have the same length"));
         }
         let ds = Dataset {
             x: flat,
             d,
-            y,
+            y: y_vec,
             groups: groups.unwrap_or_default(),
         };
         let names_owned: Vec<String> = feature_names.unwrap_or_else(|| (0..d).map(|i| format!("f{i}")).collect());
@@ -131,20 +168,58 @@ impl TLBooster {
         Ok(())
     }
 
-    fn predict(&self, x: Vec<Vec<f32>>) -> PyResult<Vec<f32>> {
+    fn predict(&self, py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
         let m = self.model.as_ref().ok_or_else(|| PyValueError::new_err("model is not fitted"))?;
-        if x.iter().any(|r| r.len() != self.n_features) {
+        let (flat, d) = extract_x(py, x)?;
+        if d != self.n_features {
             return Err(PyValueError::new_err("feature count mismatch"));
         }
-        Ok(x.iter().map(|r| m.predict(r)).collect())
+        let n = flat.len() / d;
+        if n < 2048 {
+            return Ok(flat.chunks_exact(d).map(|r| m.predict(r)).collect());
+        }
+        let t = std::thread::available_parallelism().map_or(4, |k| k.get()).min(8);
+        let mut out = vec![0.0f32; n];
+        let chunk = n.div_ceil(t);
+        std::thread::scope(|sc| {
+            for (c_idx, dst_chunk) in out.chunks_mut(chunk).enumerate() {
+                let row0 = c_idx * chunk;
+                let x_slice = &flat[row0 * d..(row0 + dst_chunk.len()) * d];
+                sc.spawn(move || {
+                    for (k, dst) in dst_chunk.iter_mut().enumerate() {
+                        *dst = m.predict(&x_slice[k * d..(k + 1) * d]);
+                    }
+                });
+            }
+        });
+        Ok(out)
     }
 
-    fn predict_proba(&self, x: Vec<Vec<f32>>) -> PyResult<Vec<Vec<f32>>> {
+    fn predict_proba(&self, py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<f32>>> {
         let m = self.model.as_ref().ok_or_else(|| PyValueError::new_err("model is not fitted"))?;
-        if x.iter().any(|r| r.len() != self.n_features) {
+        let (flat, d) = extract_x(py, x)?;
+        if d != self.n_features {
             return Err(PyValueError::new_err("feature count mismatch"));
         }
-        Ok(x.iter().map(|r| m.predict_proba(r)).collect())
+        let n = flat.len() / d;
+        if n < 2048 {
+            return Ok(flat.chunks_exact(d).map(|r| m.predict_proba(r)).collect());
+        }
+        let t = std::thread::available_parallelism().map_or(4, |k| k.get()).min(8);
+        let mut out = vec![Vec::new(); n];
+        let chunk = n.div_ceil(t);
+        std::thread::scope(|sc| {
+            for (c_idx, dst_chunk) in out.chunks_mut(chunk).enumerate() {
+                let row0 = c_idx * chunk;
+                let x_slice = &flat[row0 * d..(row0 + dst_chunk.len()) * d];
+                sc.spawn(move || {
+                    for (k, dst) in dst_chunk.iter_mut().enumerate() {
+                        *dst = m.predict_proba(&x_slice[k * d..(k + 1) * d]);
+                    }
+                });
+            }
+        });
+        Ok(out)
     }
 
     fn save(&self) -> PyResult<String> {
