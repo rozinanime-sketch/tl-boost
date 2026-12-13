@@ -124,12 +124,52 @@ impl Default for Params {
     }
 }
 
-#[derive(Clone, Debug)]
-enum Node {
-    /// Если `cat_mask != 0`: категориальный сплит ((cat_mask >> (v as u32)) & 1 != 0 → left).
-    /// Иначе: числовой x[feature] <= threshold (или NaN при default_left) → left, иначе right.
-    Split { feature: usize, threshold: f32, cat_mask: u128, left: usize, right: usize, default_left: bool },
-    Leaf(f32),
+/// Компактный 16-байтовый узел дерева (4 узла на 64B кэш-линию).
+/// `left == 0` означает лист со значением `val`; иначе `feature` хранит индекс (биты 0..30),
+/// `is_cat` (бит 30) и `default_left` (бит 31).
+#[derive(Clone, Copy, Debug)]
+struct Node {
+    val: f32,
+    feature: u32,
+    left: u32,
+    right: u32,
+}
+
+impl Node {
+    #[inline]
+    fn leaf(v: f32) -> Self {
+        Node { val: v, feature: 0, left: 0, right: 0 }
+    }
+
+    #[inline]
+    fn split(feature: usize, threshold: f32, cat_idx: Option<usize>, left: usize, right: usize, default_left: bool) -> Self {
+        let (val, cat_bit) = match cat_idx {
+            Some(ci) => (f32::from_bits(ci as u32), 1u32 << 30),
+            None => (threshold, 0),
+        };
+        let def_bit = if default_left { 1u32 << 31 } else { 0 };
+        Node { val, feature: (feature as u32) | cat_bit | def_bit, left: left as u32, right: right as u32 }
+    }
+
+    #[inline]
+    fn is_leaf(self) -> bool {
+        self.left == 0
+    }
+
+    #[inline]
+    fn feature_idx(self) -> usize {
+        (self.feature & 0x3fff_ffff) as usize
+    }
+
+    #[inline]
+    fn is_cat(self) -> bool {
+        (self.feature & (1 << 30)) != 0
+    }
+
+    #[inline]
+    fn default_left(self) -> bool {
+        (self.feature >> 31) != 0
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -158,23 +198,40 @@ fn split_go_left(v: f32, threshold: f32, cat_mask: u128, default_left: bool) -> 
 
 #[derive(Clone, Debug)]
 enum Tree {
-    Standard { nodes: Vec<Node> },
+    Standard { nodes: Vec<Node>, cat_masks: Vec<u128> },
     Symmetric { levels: Vec<SymSplit>, leaves: Vec<f32> },
 }
 
 impl Tree {
+    #[inline]
     fn predict(&self, row: &[f32]) -> f32 {
         match self {
-            Tree::Standard { nodes } => {
-                let mut i = 0;
-                loop {
-                    match nodes[i] {
-                        Node::Leaf(v) => return v,
-                        Node::Split { feature, threshold, cat_mask, left, right, default_left } => {
-                            let go_left = split_go_left(row[feature], threshold, cat_mask, default_left);
-                            i = if go_left { left } else { right };
+            Tree::Standard { nodes, cat_masks } => {
+                let mut i = 0usize;
+                if cat_masks.is_empty() {
+                    loop {
+                        let n = nodes[i];
+                        if n.left == 0 {
+                            return n.val;
                         }
+                        let v = row[(n.feature & 0x3fff_ffff) as usize];
+                        let go_left = if v.is_nan() { (n.feature >> 31) != 0 } else { v <= n.val };
+                        i = if go_left { n.left } else { n.right } as usize;
                     }
+                }
+                loop {
+                    let n = nodes[i];
+                    if n.is_leaf() {
+                        return n.val;
+                    }
+                    let v = row[n.feature_idx()];
+                    let (thr, mask) = if n.is_cat() {
+                        (0.0, cat_masks[n.val.to_bits() as usize])
+                    } else {
+                        (n.val, 0)
+                    };
+                    let go_left = split_go_left(v, thr, mask, n.default_left());
+                    i = if go_left { n.left } else { n.right } as usize;
                 }
             }
             Tree::Symmetric { levels, leaves } => {
@@ -410,17 +467,17 @@ impl Model {
         }
         for t in &self.trees {
             match t {
-                Tree::Standard { nodes } => {
+                Tree::Standard { nodes, cat_masks } => {
                     let parts: Vec<String> = nodes
                         .iter()
-                        .map(|n| match n {
-                            Node::Leaf(v) => format!("L{v}"),
-                            Node::Split { feature, threshold, cat_mask, left, right, default_left } => {
-                                if *cat_mask != 0 {
-                                    format!("C{feature},{cat_mask},{left},{right},{}", *default_left as u8)
-                                } else {
-                                    format!("S{feature},{threshold},{left},{right},{}", *default_left as u8)
-                                }
+                        .map(|&n| {
+                            if n.is_leaf() {
+                                format!("L{}", n.val)
+                            } else if n.is_cat() {
+                                let mask = cat_masks[n.val.to_bits() as usize];
+                                format!("C{},{mask},{},{},{}", n.feature_idx(), n.left, n.right, n.default_left() as u8)
+                            } else {
+                                format!("S{},{},{},{},{}", n.feature_idx(), n.val, n.left, n.right, n.default_left() as u8)
                             }
                         })
                         .collect();
@@ -517,38 +574,42 @@ impl Model {
             }
             let body = l.strip_prefix("tree ").ok_or_else(|| bad(l))?;
             let mut nodes = Vec::new();
+            let mut cat_masks = Vec::new();
             for tok in body.split_whitespace() {
                 nodes.push(if let Some(v) = tok.strip_prefix('L') {
-                    Node::Leaf(v.parse().map_err(|_| bad(l))?)
+                    Node::leaf(v.parse().map_err(|_| bad(l))?)
                 } else if let Some(rest) = tok.strip_prefix('C') {
                     let p: Vec<&str> = rest.split(',').collect();
                     if p.len() != 5 {
                         return Err(bad(l));
                     }
-                    Node::Split {
-                        feature: p[0].parse().map_err(|_| bad(l))?,
-                        threshold: 0.0,
-                        cat_mask: p[1].parse().map_err(|_| bad(l))?,
-                        left: p[2].parse().map_err(|_| bad(l))?,
-                        right: p[3].parse().map_err(|_| bad(l))?,
-                        default_left: p[4] != "0",
-                    }
+                    let mask: u128 = p[1].parse().map_err(|_| bad(l))?;
+                    let ci = cat_masks.len();
+                    cat_masks.push(mask);
+                    Node::split(
+                        p[0].parse().map_err(|_| bad(l))?,
+                        0.0,
+                        Some(ci),
+                        p[2].parse().map_err(|_| bad(l))?,
+                        p[3].parse().map_err(|_| bad(l))?,
+                        p[4] != "0",
+                    )
                 } else {
                     let p: Vec<&str> = tok.strip_prefix('S').ok_or_else(|| bad(l))?.split(',').collect();
                     if p.len() != 4 && p.len() != 5 {
                         return Err(bad(l));
                     }
-                    Node::Split {
-                        feature: p[0].parse().map_err(|_| bad(l))?,
-                        threshold: p[1].parse().map_err(|_| bad(l))?,
-                        cat_mask: 0,
-                        left: p[2].parse().map_err(|_| bad(l))?,
-                        right: p[3].parse().map_err(|_| bad(l))?,
-                        default_left: p.get(4).is_none_or(|&v| v != "0"),
-                    }
+                    Node::split(
+                        p[0].parse().map_err(|_| bad(l))?,
+                        p[1].parse().map_err(|_| bad(l))?,
+                        None,
+                        p[2].parse().map_err(|_| bad(l))?,
+                        p[3].parse().map_err(|_| bad(l))?,
+                        p.get(4).is_none_or(|&v| v != "0"),
+                    )
                 });
             }
-            trees.push(Tree::Standard { nodes });
+            trees.push(Tree::Standard { nodes, cat_masks });
         }
         Ok(Model { objective, feature_names, base, class_base, n_classes, trees, gain })
     }
@@ -2033,7 +2094,8 @@ fn grow(
     let (pool, hscratch, c, gh, p) = (ctx.pool, ctx.hscratch, ctx.c, ctx.gh, ctx.p);
     let (bins, n, len) = (c.bins, gh.len(), rows.len());
     let leaf = |gs: f64, hs: f64| (-soft_thresh(gs, p.alpha as f64) / (hs + p.lambda as f64)) as f32 * p.learning_rate;
-    let mut nodes = vec![Node::Leaf(0.0)];
+    let mut nodes = vec![Node::leaf(0.0)];
+    let mut cat_masks = Vec::new();
     spare.resize(len, 0);
     let root = histograms(pool, hscratch, c, gh, &[&rows[..]]).pop().expect("one job");
     let add = |pred: &mut [f32], rows: &[u32], v: f32| rows.iter().for_each(|&i| pred[i as usize] += v);
@@ -2047,7 +2109,7 @@ fn grow(
             let (gt, ht) = totals(bins, &hist);
             let Some((f, bin, cat_mask, default_left, gain)) = best_split(ctx, &hist, gt, ht) else {
                 let v = leaf(gt, ht);
-                nodes[node] = Node::Leaf(v);
+                nodes[node] = Node::leaf(v);
                 add(pred, &rows[a..b], v);
                 hscratch.put(hist);
                 continue;
@@ -2061,10 +2123,17 @@ fn grow(
             let (gl, hl) = child_sums(ctx, &hist, (f, bin, cat_mask, default_left), gt, ht);
             let (li, ri) = (nodes.len(), nodes.len() + 1);
             let (vl, vr) = (leaf(gl, hl), leaf(gt - gl, ht - hl));
-            nodes.push(Node::Leaf(vl));
-            nodes.push(Node::Leaf(vr));
+            nodes.push(Node::leaf(vl));
+            nodes.push(Node::leaf(vr));
+            let cat_idx = if cat_mask != 0 {
+                let ci = cat_masks.len();
+                cat_masks.push(cat_mask);
+                Some(ci)
+            } else {
+                None
+            };
             let threshold = if cat_mask != 0 { 0.0 } else { c.edges[f][bin] };
-            nodes[node] = Node::Split { feature: f, threshold, cat_mask, left: li, right: ri, default_left };
+            nodes[node] = Node::split(f, threshold, cat_idx, li, ri, default_left);
             if last {
                 add(pred, &rows[a..m], vl);
                 add(pred, &rows[m..b], vr);
@@ -2091,11 +2160,11 @@ fn grow(
     for (node, a, b, hist) in frontier {
         let (gt, ht) = totals(bins, &hist);
         let v = leaf(gt, ht);
-        nodes[node] = Node::Leaf(v);
+        nodes[node] = Node::leaf(v);
         add(pred, &rows[a..b], v);
         hscratch.put(hist);
     }
-    Tree::Standard { nodes }
+    Tree::Standard { nodes, cat_masks }
 }
 
 struct LeafCand {
@@ -2143,7 +2212,8 @@ fn grow_leafwise(
     let (bins, n, len) = (c.bins, gh.len(), rows.len());
     let leaf = |gs: f64, hs: f64| (-soft_thresh(gs, p.alpha as f64) / (hs + p.lambda as f64)) as f32 * p.learning_rate;
     let add = |pred: &mut [f32], rows: &[u32], v: f32| rows.iter().for_each(|&i| pred[i as usize] += v);
-    let mut nodes = vec![Node::Leaf(0.0)];
+    let mut nodes = vec![Node::leaf(0.0)];
+    let mut cat_masks = Vec::new();
     spare.resize(len, 0);
     let root = histograms(pool, hscratch, c, gh, &[&rows[..]]).pop().expect("one job");
     let (gt0, ht0) = totals(bins, &root);
@@ -2152,10 +2222,10 @@ fn grow_leafwise(
         heap.push(LeafCand { gain, node: 0, a: 0, b: len, depth: 0, hist: root, f, bin, cat_mask, default_left, gt: gt0, ht: ht0 });
     } else {
         let v = leaf(gt0, ht0);
-        nodes[0] = Node::Leaf(v);
+        nodes[0] = Node::leaf(v);
         add(pred, rows, v);
         hscratch.put(root);
-        return Tree::Standard { nodes };
+        return Tree::Standard { nodes, cat_masks };
     }
     let mut leaves_count = 1usize;
     while leaves_count < p.max_leaves {
@@ -2165,10 +2235,17 @@ fn grow_leafwise(
         let nan_bin = c.orig_n_bins[cand.f] - 1;
         let m = cand.a + partition_node(pool, &mut rows[cand.a..cand.b], spare, col, nan_bin, cand.bin, cand.cat_mask, cand.default_left);
         let (li, ri) = (nodes.len(), nodes.len() + 1);
-        nodes.push(Node::Leaf(0.0));
-        nodes.push(Node::Leaf(0.0));
+        nodes.push(Node::leaf(0.0));
+        nodes.push(Node::leaf(0.0));
+        let cat_idx = if cand.cat_mask != 0 {
+            let ci = cat_masks.len();
+            cat_masks.push(cand.cat_mask);
+            Some(ci)
+        } else {
+            None
+        };
         let threshold = if cand.cat_mask != 0 { 0.0 } else { c.edges[cand.f][cand.bin] };
-        nodes[cand.node] = Node::Split { feature: cand.f, threshold, cat_mask: cand.cat_mask, left: li, right: ri, default_left: cand.default_left };
+        nodes[cand.node] = Node::split(cand.f, threshold, cat_idx, li, ri, cand.default_left);
         leaves_count += 1;
 
         let child_depth = cand.depth + 1;
@@ -2176,8 +2253,8 @@ fn grow_leafwise(
         if !can_split_children {
             let (gl, hl) = child_sums(ctx, &cand.hist, (cand.f, cand.bin, cand.cat_mask, cand.default_left), cand.gt, cand.ht);
             let (vl, vr) = (leaf(gl, hl), leaf(cand.gt - gl, cand.ht - hl));
-            nodes[li] = Node::Leaf(vl);
-            nodes[ri] = Node::Leaf(vr);
+            nodes[li] = Node::leaf(vl);
+            nodes[ri] = Node::leaf(vr);
             add(pred, &rows[cand.a..m], vl);
             add(pred, &rows[m..cand.b], vr);
             hscratch.put(cand.hist);
@@ -2198,7 +2275,7 @@ fn grow_leafwise(
                 heap.push(LeafCand { gain, node: cnode, a: ca, b: cb, depth: child_depth, hist: chist, f, bin, cat_mask, default_left, gt, ht });
             } else {
                 let v = leaf(gt, ht);
-                nodes[cnode] = Node::Leaf(v);
+                nodes[cnode] = Node::leaf(v);
                 add(pred, &rows[ca..cb], v);
                 hscratch.put(chist);
             }
@@ -2206,11 +2283,11 @@ fn grow_leafwise(
     }
     for cand in heap {
         let v = leaf(cand.gt, cand.ht);
-        nodes[cand.node] = Node::Leaf(v);
+        nodes[cand.node] = Node::leaf(v);
         add(pred, &rows[cand.a..cand.b], v);
         hscratch.put(cand.hist);
     }
-    Tree::Standard { nodes }
+    Tree::Standard { nodes, cat_masks }
 }
 
 /// Симметричное (Oblivious) дерево: все узлы уровня делятся по одной паре (признак, порог).
