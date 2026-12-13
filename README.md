@@ -51,7 +51,7 @@ Measured on the same machine with `RUSTFLAGS="-C target-cpu=native"` (`--release
 
 | Crate | External deps | Accuracy | Logloss | Train time | Predict (2,017 rows) |
 |---|---|---|---|---|---|
-| **`tl-boost`** (`0.1.0`) | **0 (`std` only)** | 96.28% *(GOSS: **96.58%**)* | 0.0942 *(GOSS: 0.0911)* | 0.451 s *(GOSS: 0.4 s)* | 2.27 ms |
+| **`tl-boost`** (`0.1.0`) | **0 (`std` only)** | 96.28% *(GOSS: **96.58%**)* | 0.0942 *(GOSS: 0.0911)* | 0.455 s *(GOSS: 0.4 s)* | **1.36 ms** |
 | `forust-ml` (`0.8.1`) | 6 (`rayon`, `serde`, …) | 96.43% | **0.0884** | **0.405 s** | 5.67 ms |
 | `hessboost` (`0.4.9`) | 11 (`rayon`, `zstd`, …) | 96.33% | 0.0901 | 0.438 s | **0.72 ms** |
 | `nanogbm` (`0.7.0`) | 7 (`rayon`, `gxhash`, …) | **96.53%** | 0.0924 | 0.871 s | 9.29 ms |
@@ -62,25 +62,25 @@ Measured on the same machine with `RUSTFLAGS="-C target-cpu=native"` (`--release
 **Environment:** AMD Ryzen 5 5600H (6C/12T, 8 threads used), 7.2 GiB RAM, Linux 7.3.8, `rustc 1.100.1`, `lightgbm 4.7.0`, `xgboost 3.4.1`, `scikit-learn 1.10.0`, `numpy 2.5.5`.  
 Measured under matched settings (`8 threads`, `max_bin = 64`, `lr = 0.1`, `lambda = 1.0`).
 
-**Trade-off summary:** On medium tabular datasets (20k–100k rows), `LightGBM` is **2–3× faster** to train (`0.52 s`–`1.05 s` vs `1.13 s`–`3.15 s`) thanks to its C++ / OpenMP runtime. `tl-boost` trades that medium-scale training speed for **zero external dependencies in pure Rust**, matching or beating `LightGBM` on large 264k-row `LambdaRank` (`1.6 s` vs `1.79 s`), beating `LightGBM` on batch `predict` (`23.8 ms` vs `51.0 ms` on California Housing; `73.3 ms` vs `112.8 ms` on Covertype), and outperforming `XGBoost` in accuracy on both `California Housing` and `Covertype`.
+**Trade-off summary:** On medium tabular datasets (20k–100k rows), `LightGBM` is **2–3× faster** to train (`0.52 s`–`1.01 s` vs `1.11 s`–`3.05 s`) thanks to its C++ / OpenMP runtime. `tl-boost` trades that medium-scale training speed for **zero external dependencies in pure Rust**, matching or beating `LightGBM` on large 264k-row `LambdaRank` (`1.6 s` vs `1.79 s`), beating `LightGBM` by **2–3×** on batch `predict` (`17.1 ms` vs `49.3 ms` on California Housing; `63.2 ms` vs `114.5 ms` on Covertype), and outperforming `XGBoost` in accuracy on both `California Housing` and `Covertype`.
 
 **California Housing (20,640 rows, 8 features, 5-fold CV, `Regression`, 300 trees, `depth = 5`):**
 
 | Engine | 5-fold RMSE | Train time (5 folds) | Predict time (5 folds) |
 |---|---|---|---|
-| **`tl-boost`** | **0.4602 ± 0.0111** | 1.13 s | **23.8 ms** |
-| `LightGBM` | 0.4615 ± 0.0116 | **0.52 s** | 51.0 ms |
-| `XGBoost` | 0.4619 ± 0.0112 | 1.88 s | **15.5 ms** |
+| **`tl-boost`** | **0.4602 ± 0.0111** | 1.11 s | **17.1 ms** |
+| `LightGBM` | 0.4615 ± 0.0116 | **0.52 s** | 49.3 ms |
+| `XGBoost` | 0.4619 ± 0.0112 | 1.82 s | **13.6 ms** |
 
 **Covertype (100,000 train / 25,000 test, 54 features, 7 classes, `Multiclass`, 100 trees):**
 
 | Engine & growth settings | Accuracy | Logloss | Train time | Predict time |
 |---|---|---|---|---|
-| `LightGBM` (`num_leaves = 31`, `max_depth = -1`) | **85.24%** | **0.3703** | **1.05 s** | 111.9 ms |
-| **`tl-boost` (`max_leaves = 31`, `depth = 0`)** | 83.67% | 0.4001 | 3.15 s | 83.6 ms |
-| `LightGBM` (`num_leaves = 31`, `max_depth = 5`) | 81.19% | 0.4507 | **0.86 s** | 112.8 ms |
-| **`tl-boost` (`depth = 5`)** | 79.54% | 0.4846 | 1.82 s | **73.3 ms** |
-| `XGBoost` (`max_depth = 5`) | 78.68% | 0.4970 | 2.05 s | **34.2 ms** |
+| `LightGBM` (`num_leaves = 31`, `max_depth = -1`) | **85.24%** | **0.3703** | **1.01 s** | 115.4 ms |
+| **`tl-boost` (`max_leaves = 31`, `depth = 0`)** | 83.67% | 0.4001 | 3.05 s | 81.6 ms |
+| `LightGBM` (`num_leaves = 31`, `max_depth = 5`) | 81.19% | 0.4507 | **0.79 s** | 114.5 ms |
+| **`tl-boost` (`depth = 5`)** | 79.54% | 0.4846 | 1.77 s | **63.2 ms** |
+| `XGBoost` (`max_depth = 5`) | 78.68% | 0.4970 | 2.05 s | **34.1 ms** |
 
 ## Quick Start
 

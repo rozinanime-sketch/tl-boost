@@ -246,32 +246,34 @@ impl Tree {
     }
 
     #[inline]
-    fn predict_4(&self, r0: &[f32], r1: &[f32], r2: &[f32], r3: &[f32]) -> [f32; 4] {
+    fn predict_8(&self, xc: &[f32], d: usize) -> [f32; 8] {
+        let r = |k: usize| &xc[k * d..(k + 1) * d];
         if let Tree::Standard { nodes, cat_masks } = self {
             if cat_masks.is_empty() {
-                let (mut i0, mut i1, mut i2, mut i3) = (0usize, 0usize, 0usize, 0usize);
+                let mut idx = [0usize; 8];
                 loop {
-                    let (n0, n1, n2, n3) = (nodes[i0], nodes[i1], nodes[i2], nodes[i3]);
-                    if (n0.left | n1.left | n2.left | n3.left) == 0 {
-                        return [n0.val, n1.val, n2.val, n3.val];
+                    let ns = [
+                        nodes[idx[0]], nodes[idx[1]], nodes[idx[2]], nodes[idx[3]],
+                        nodes[idx[4]], nodes[idx[5]], nodes[idx[6]], nodes[idx[7]],
+                    ];
+                    if (ns[0].left | ns[1].left | ns[2].left | ns[3].left | ns[4].left | ns[5].left | ns[6].left | ns[7].left) == 0 {
+                        return [ns[0].val, ns[1].val, ns[2].val, ns[3].val, ns[4].val, ns[5].val, ns[6].val, ns[7].val];
                     }
-                    let step = |idx: usize, n: Node, row: &[f32]| -> usize {
-                        if n.left == 0 {
-                            idx
-                        } else {
-                            let v = row[(n.feature & 0x3fff_ffff) as usize];
+                    for k in 0..8 {
+                        let n = ns[k];
+                        if n.left != 0 {
+                            let v = r(k)[(n.feature & 0x3fff_ffff) as usize];
                             let go_left = if v.is_nan() { (n.feature >> 31) != 0 } else { v <= n.val };
-                            if go_left { n.left as usize } else { n.right as usize }
+                            idx[k] = if go_left { n.left as usize } else { n.right as usize };
                         }
-                    };
-                    i0 = step(i0, n0, r0);
-                    i1 = step(i1, n1, r1);
-                    i2 = step(i2, n2, r2);
-                    i3 = step(i3, n3, r3);
+                    }
                 }
             }
         }
-        [self.predict(r0), self.predict(r1), self.predict(r2), self.predict(r3)]
+        [
+            self.predict(r(0)), self.predict(r(1)), self.predict(r(2)), self.predict(r(3)),
+            self.predict(r(4)), self.predict(r(5)), self.predict(r(6)), self.predict(r(7)),
+        ]
     }
 }
 
@@ -343,21 +345,14 @@ impl Model {
         let run_block = |x_blk: &[f32], o_blk: &mut [f32]| {
             const BLK: usize = 64;
             for (xc, oc) in x_blk.chunks(BLK * d).zip(o_blk.chunks_mut(BLK)) {
-                let (o4, o_rem) = oc.as_chunks_mut::<4>();
-                let rem_off = o4.len() * 4;
+                let (o8, o_rem) = oc.as_chunks_mut::<8>();
+                let rem_off = o8.len() * 8;
                 for t in self.trees.iter().step_by(step) {
-                    for (k, o_arr) in o4.iter_mut().enumerate() {
-                        let b = k * 4 * d;
-                        let p = t.predict_4(
-                            &xc[b..b + d],
-                            &xc[b + d..b + 2 * d],
-                            &xc[b + 2 * d..b + 3 * d],
-                            &xc[b + 3 * d..b + 4 * d],
-                        );
-                        o_arr[0] += p[0];
-                        o_arr[1] += p[1];
-                        o_arr[2] += p[2];
-                        o_arr[3] += p[3];
+                    for (k, o_arr) in o8.iter_mut().enumerate() {
+                        let p = t.predict_8(&xc[k * 8 * d..(k + 1) * 8 * d], d);
+                        for j in 0..8 {
+                            o_arr[j] += p[j];
+                        }
                     }
                     for (k, o) in o_rem.iter_mut().enumerate() {
                         *o += t.predict(&xc[(rem_off + k) * d..(rem_off + k + 1) * d]);
@@ -1687,28 +1682,31 @@ fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, gh: &[(f32,
         let n = gh.len();
         let tn = threads().min(jobs.len() * c.d);
         if tn > 1 {
+            #[derive(Clone, Copy)]
+            struct DisjointHist(*mut (f64, f64));
+            unsafe impl Send for DisjointHist {}
+            unsafe impl Sync for DisjointHist {}
+
             let mut out: Vec<Hist> = (0..jobs.len()).map(|_| scratch.take(false)).collect();
-            type FeatTask<'a> = (usize, usize, std::sync::Mutex<&'a mut [(f64, f64)]>);
-            let mut tasks: Vec<FeatTask<'_>> = Vec::with_capacity(jobs.len() * c.d);
-            for (job_idx, hist) in out.iter_mut().enumerate() {
-                let mut rest = hist.as_mut_slice();
-                for (f, &nb) in c.bins.n_bins.iter().enumerate() {
-                    let (head, tail) = rest.split_at_mut(nb);
-                    tasks.push((job_idx, f, std::sync::Mutex::new(head)));
-                    rest = tail;
-                }
-            }
+            let ptrs: Vec<DisjointHist> = out.iter_mut().map(|h| DisjointHist(h.as_mut_ptr())).collect();
+            let total_tasks = jobs.len() * c.d;
             let next = std::sync::atomic::AtomicUsize::new(0);
             pool.run(tn, &|_wid| {
                 loop {
                     let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((job_idx, f, dst_mtx)) = tasks.get(k) else { break };
+                    if k >= total_tasks {
+                        break;
+                    }
+                    let job_idx = k / c.d;
+                    let f = k % c.d;
+                    let off = c.bins.offset[f];
+                    let nb = c.bins.n_bins[f];
                     let col = &c.hist_x_col[f * n..(f + 1) * n];
-                    let mut dst = dst_mtx.lock().unwrap();
-                    histogram_col_into(col, gh, jobs[*job_idx], &mut dst);
+                    // SAFETY: каждая пара `(job_idx, f)` пишет в непересекающийся диапазон `[off..off + nb]` буфера `out[job_idx]`.
+                    let dst = unsafe { std::slice::from_raw_parts_mut(ptrs[job_idx].0.add(off), nb) };
+                    histogram_col_into(col, gh, jobs[job_idx], dst);
                 }
             });
-            drop(tasks);
             return out;
         }
     }
