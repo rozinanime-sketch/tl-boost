@@ -2273,10 +2273,10 @@ fn grow(
     for level in 0..p.depth {
         let last = level + 1 == p.depth;
         // (левый, правый, a, m, b, гистограмма родителя, меньший ли левый)
+        let node_splits = best_splits_frontier(ctx, &frontier);
         let mut split = Vec::new();
-        for (node, a, b, hist) in frontier {
-            let (gt, ht) = totals(bins, &hist);
-            let Some((f, bin, cat_mask, default_left, gain)) = best_split(ctx, &hist, gt, ht) else {
+        for ((node, a, b, hist), (gt, ht, cand)) in frontier.into_iter().zip(node_splits) {
+            let Some((f, bin, cat_mask, default_left, gain)) = cand else {
                 let v = leaf(gt, ht);
                 nodes[node] = Node::leaf(v);
                 add(pred, &rows[a..b], v);
@@ -2604,6 +2604,53 @@ fn soft_thresh(g: f64, alpha: f64) -> f64 {
     } else {
         0.0
     }
+}
+
+type SplitCand = Option<(usize, usize, u128, bool, f64)>;
+
+/// Поиск лучшего сплита для всех узлов уровня за один барьер `ThreadPool`.
+fn best_splits_frontier(ctx: &TreeCtx<'_>, frontier: &[(usize, usize, usize, Hist)]) -> Vec<(f64, f64, SplitCand)> {
+    let (c, p) = (ctx.c, ctx.p);
+    let (lambda, alpha) = (p.lambda as f64, p.alpha as f64);
+    if frontier.len() == 1 {
+        let (gt, ht) = totals(c.bins, &frontier[0].3);
+        return vec![(gt, ht, best_split(ctx, &frontier[0].3, gt, ht))];
+    }
+    let meta: Vec<(f64, f64, f64)> = frontier
+        .iter()
+        .map(|(_, _, _, h)| {
+            let (gt, ht) = totals(c.bins, h);
+            let gs = soft_thresh(gt, alpha);
+            (gt, ht, gs * gs / (ht + lambda))
+        })
+        .collect();
+    if c.bins.total * frontier.len() >= 4096 {
+        let tn = threads().min(frontier.len());
+        if tn > 1 {
+            let slots: Vec<std::sync::Mutex<SplitCand>> =
+                (0..frontier.len()).map(|_| std::sync::Mutex::new(None)).collect();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            ctx.pool.run(tn, &|_wid| {
+                loop {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if k >= frontier.len() {
+                        break;
+                    }
+                    let (gt, ht, parent) = meta[k];
+                    *slots[k].lock().unwrap() = best_split_range(ctx, &frontier[k].3, gt, ht, parent, 0..c.orig_d);
+                }
+            });
+            return meta
+                .into_iter()
+                .zip(slots)
+                .map(|((gt, ht, _), s)| (gt, ht, s.into_inner().unwrap()))
+                .collect();
+        }
+    }
+    meta.into_iter()
+        .enumerate()
+        .map(|(k, (gt, ht, parent))| (gt, ht, best_split_range(ctx, &frontier[k].3, gt, ht, parent, 0..c.orig_d)))
+        .collect()
 }
 
 /// Лучшее разбиение узла по его гистограмме (при `orig_d >= 32` и `bins >= 2048` параллелится по признакам).
