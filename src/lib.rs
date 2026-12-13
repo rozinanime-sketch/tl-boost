@@ -190,6 +190,7 @@ pub struct Model {
     pub objective: Objective,
     pub feature_names: Vec<String>,
     base: f32,
+    class_base: Vec<f32>,
     n_classes: usize,
     trees: Vec<Tree>,
     /// Суммарный выигрыш разбиений по каждому признаку — его «важность».
@@ -202,7 +203,8 @@ impl Model {
         if self.n_classes <= 1 {
             self.base + self.trees.iter().map(|t| t.predict(row)).sum::<f32>()
         } else {
-            self.trees.iter().step_by(self.n_classes).map(|t| t.predict(row)).sum::<f32>()
+            let b0 = self.class_base.first().copied().unwrap_or(self.base);
+            b0 + self.trees.iter().step_by(self.n_classes).map(|t| t.predict(row)).sum::<f32>()
         }
     }
 
@@ -217,7 +219,11 @@ impl Model {
             let p = self.probability(row);
             return vec![1.0 - p, p];
         }
-        let mut logits = vec![0.0f32; self.n_classes];
+        let mut logits = if self.class_base.len() == self.n_classes {
+            self.class_base.clone()
+        } else {
+            vec![0.0f32; self.n_classes]
+        };
         for (idx, t) in self.trees.iter().enumerate() {
             logits[idx % self.n_classes] += t.predict(row);
         }
@@ -285,6 +291,9 @@ impl Model {
         writeln!(s, "features {}", self.feature_names.join("\t")).unwrap();
         writeln!(s, "gain {}", self.gain.iter().map(|g| g.to_string()).collect::<Vec<_>>().join(" ")).unwrap();
         writeln!(s, "base {}", self.base).unwrap();
+        if !self.class_base.is_empty() {
+            writeln!(s, "class_base {}", self.class_base.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ")).unwrap();
+        }
         for t in &self.trees {
             match t {
                 Tree::Standard { nodes } => {
@@ -347,9 +356,14 @@ impl Model {
         let feature_names: Vec<String> = field("features")?.split('\t').filter(|s| !s.is_empty()).map(String::from).collect();
         let gain = field("gain")?.split_whitespace().map(|g| g.parse().map_err(|_| "bad gain")).collect::<Result<_, _>>()?;
         let base = field("base")?.parse().map_err(|_| "bad base")?;
+        let mut class_base = Vec::new();
         let bad = |l: &str| format!("bad node in {l}");
         let mut trees = Vec::new();
         for l in lines.filter(|l| !l.is_empty()) {
+            if let Some(body) = l.strip_prefix("class_base ") {
+                class_base = body.split_whitespace().map(|v| v.parse().map_err(|_| "bad class_base")).collect::<Result<_, _>>()?;
+                continue;
+            }
             if let Some(body) = l.strip_prefix("sym ") {
                 let (lvs_str, lfs_str) = body.split_once(" | ").ok_or_else(|| bad(l))?;
                 let mut levels = Vec::new();
@@ -422,7 +436,7 @@ impl Model {
             }
             trees.push(Tree::Standard { nodes });
         }
-        Ok(Model { objective, feature_names, base, n_classes, trees, gain })
+        Ok(Model { objective, feature_names, base, class_base, n_classes, trees, gain })
     }
 }
 
@@ -974,7 +988,26 @@ fn train_inner(
             (sy / sw.max(1e-12)) as f32
         }
     };
+    let class_base: Vec<f32> = if objective == Objective::Multiclass {
+        let mut counts = vec![0.0f64; n_classes];
+        let mut total_w = 0.0f64;
+        for i in 0..n {
+            let w = if has_weights { options.weights[i] as f64 } else { 1.0 };
+            let c = (data.y[i] as usize).min(n_classes - 1);
+            counts[c] += w;
+            total_w += w;
+        }
+        let denom = total_w.max(1e-12);
+        counts.iter().map(|&cnt| (cnt / denom).max(1e-6).ln() as f32).collect()
+    } else {
+        Vec::new()
+    };
     let mut pred = vec![base; n * n_classes];
+    if objective == Objective::Multiclass {
+        for i in 0..n {
+            pred[i * n_classes..(i + 1) * n_classes].copy_from_slice(&class_base);
+        }
+    }
     let (mut g, mut h) = (vec![0f32; n], vec![0f32; n]);
     let mut trees = Vec::with_capacity(params.trees * n_classes);
     let mut gain_by_feature = vec![0f64; d];
@@ -991,7 +1024,15 @@ fn train_inner(
     let mut unit_scores: Vec<f32> = vec![0.0; units.len()];
     let rank_tables = (objective == Objective::LambdaRank).then(|| RankTables::new(&data.y, &data.groups));
     let pool = ThreadPool::new(threads());
-    let mut val_pred = val.map(|v| vec![base; v.n() * n_classes]);
+    let mut val_pred = val.map(|v| {
+        let mut vp = vec![base; v.n() * n_classes];
+        if objective == Objective::Multiclass {
+            for i in 0..v.n() {
+                vp[i * n_classes..(i + 1) * n_classes].copy_from_slice(&class_base);
+            }
+        }
+        vp
+    });
     let mut best_loss = f32::INFINITY;
     let mut best_iters = 0usize;
     let mut stale = 0usize;
@@ -1035,13 +1076,14 @@ fn train_inner(
                     probs_buf[i * n_classes + c] /= sum.max(1e-12);
                 }
             }
+            let k_factor = (n_classes - 1) as f32 / n_classes as f32;
             for c in 0..n_classes {
                 for i in 0..n {
                     let p = probs_buf[i * n_classes + c];
                     let target = if (data.y[i] as usize) == c { 1.0 } else { 0.0 };
                     let w = if has_weights { options.weights[i] } else { 1.0 };
                     g[i] = (p - target) * w;
-                    h[i] = (2.0 * p * (1.0 - p)).max(1e-6) * w;
+                    h[i] = (2.0 * p * (1.0 - p) * k_factor).max(1e-6) * w;
                     class_pred[i] = pred[i * n_classes + c];
                 }
                 rows.clear();
@@ -1264,6 +1306,7 @@ fn train_inner(
         objective,
         feature_names: feature_names.iter().map(|s| s.to_string()).collect(),
         base,
+        class_base,
         n_classes,
         trees,
         gain: gain_by_feature,
