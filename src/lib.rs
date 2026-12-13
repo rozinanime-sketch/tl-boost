@@ -244,6 +244,35 @@ impl Tree {
             }
         }
     }
+
+    #[inline]
+    fn predict_4(&self, r0: &[f32], r1: &[f32], r2: &[f32], r3: &[f32]) -> [f32; 4] {
+        if let Tree::Standard { nodes, cat_masks } = self {
+            if cat_masks.is_empty() {
+                let (mut i0, mut i1, mut i2, mut i3) = (0usize, 0usize, 0usize, 0usize);
+                loop {
+                    let (n0, n1, n2, n3) = (nodes[i0], nodes[i1], nodes[i2], nodes[i3]);
+                    if (n0.left | n1.left | n2.left | n3.left) == 0 {
+                        return [n0.val, n1.val, n2.val, n3.val];
+                    }
+                    let step = |idx: usize, n: Node, row: &[f32]| -> usize {
+                        if n.left == 0 {
+                            idx
+                        } else {
+                            let v = row[(n.feature & 0x3fff_ffff) as usize];
+                            let go_left = if v.is_nan() { (n.feature >> 31) != 0 } else { v <= n.val };
+                            if go_left { n.left as usize } else { n.right as usize }
+                        }
+                    };
+                    i0 = step(i0, n0, r0);
+                    i1 = step(i1, n1, r1);
+                    i2 = step(i2, n2, r2);
+                    i3 = step(i3, n3, r3);
+                }
+            }
+        }
+        [self.predict(r0), self.predict(r1), self.predict(r2), self.predict(r3)]
+    }
 }
 
 #[derive(Clone)]
@@ -256,6 +285,7 @@ pub struct Model {
     trees: Vec<Tree>,
     /// Суммарный выигрыш разбиений по каждому признаку — его «важность».
     pub gain: Vec<f64>,
+    pool: std::sync::Arc<std::sync::OnceLock<ThreadPool>>,
 }
 
 impl Model {
@@ -313,9 +343,24 @@ impl Model {
         let run_block = |x_blk: &[f32], o_blk: &mut [f32]| {
             const BLK: usize = 64;
             for (xc, oc) in x_blk.chunks(BLK * d).zip(o_blk.chunks_mut(BLK)) {
+                let (o4, o_rem) = oc.as_chunks_mut::<4>();
+                let rem_off = o4.len() * 4;
                 for t in self.trees.iter().step_by(step) {
-                    for (k, o) in oc.iter_mut().enumerate() {
-                        *o += t.predict(&xc[k * d..(k + 1) * d]);
+                    for (k, o_arr) in o4.iter_mut().enumerate() {
+                        let b = k * 4 * d;
+                        let p = t.predict_4(
+                            &xc[b..b + d],
+                            &xc[b + d..b + 2 * d],
+                            &xc[b + 2 * d..b + 3 * d],
+                            &xc[b + 3 * d..b + 4 * d],
+                        );
+                        o_arr[0] += p[0];
+                        o_arr[1] += p[1];
+                        o_arr[2] += p[2];
+                        o_arr[3] += p[3];
+                    }
+                    for (k, o) in o_rem.iter_mut().enumerate() {
+                        *o += t.predict(&xc[(rem_off + k) * d..(rem_off + k + 1) * d]);
                     }
                 }
             }
@@ -323,12 +368,14 @@ impl Model {
         if n >= 256 && n * (self.trees.len() / step) >= 32_768 {
             let t = threads();
             let chunk = n.div_ceil(t);
-            std::thread::scope(|sc| {
-                for (c_idx, o_chunk) in out.chunks_mut(chunk).enumerate() {
-                    let row0 = c_idx * chunk;
-                    let x_chunk = &x[row0 * d..(row0 + o_chunk.len()) * d];
-                    sc.spawn(move || run_block(x_chunk, o_chunk));
-                }
+            let slices: Vec<std::sync::Mutex<&mut [f32]>> =
+                out.chunks_mut(chunk).map(std::sync::Mutex::new).collect();
+            let pool = self.pool.get_or_init(|| ThreadPool::new(t));
+            pool.run(slices.len(), &|wid| {
+                let row0 = wid * chunk;
+                let mut o_chunk = slices[wid].lock().unwrap();
+                let x_chunk = &x[row0 * d..(row0 + o_chunk.len()) * d];
+                run_block(x_chunk, &mut o_chunk);
             });
         } else {
             run_block(x, &mut out);
@@ -396,13 +443,15 @@ impl Model {
         if n >= 256 && n * self.trees.len() >= 32_768 {
             let t = threads();
             let chunk = n.div_ceil(t);
-            std::thread::scope(|sc| {
-                for (c_idx, o_chunk) in out.chunks_mut(chunk * nc).enumerate() {
-                    let row0 = c_idx * chunk;
-                    let rows_c = o_chunk.len() / nc;
-                    let x_chunk = &x[row0 * d..(row0 + rows_c) * d];
-                    sc.spawn(move || run_block(x_chunk, o_chunk));
-                }
+            let slices: Vec<std::sync::Mutex<&mut [f32]>> =
+                out.chunks_mut(chunk * nc).map(std::sync::Mutex::new).collect();
+            let pool = self.pool.get_or_init(|| ThreadPool::new(t));
+            pool.run(slices.len(), &|wid| {
+                let row0 = wid * chunk;
+                let mut o_chunk = slices[wid].lock().unwrap();
+                let rows_c = o_chunk.len() / nc;
+                let x_chunk = &x[row0 * d..(row0 + rows_c) * d];
+                run_block(x_chunk, &mut o_chunk);
             });
         } else {
             run_block(x, &mut out);
@@ -611,7 +660,16 @@ impl Model {
             }
             trees.push(Tree::Standard { nodes, cat_masks });
         }
-        Ok(Model { objective, feature_names, base, class_base, n_classes, trees, gain })
+        Ok(Model {
+            objective,
+            feature_names,
+            base,
+            class_base,
+            n_classes,
+            trees,
+            gain,
+            pool: std::sync::Arc::new(std::sync::OnceLock::new()),
+        })
     }
 }
 
@@ -1486,6 +1544,8 @@ fn train_inner(
     if val.is_some() && best_iters > 0 && trees.len() > best_iters * n_classes {
         trees.truncate(best_iters * n_classes);
     }
+    let pool_cell = std::sync::OnceLock::new();
+    let _ = pool_cell.set(pool);
     Model {
         objective,
         feature_names: feature_names.iter().map(|s| s.to_string()).collect(),
@@ -1494,6 +1554,7 @@ fn train_inner(
         n_classes,
         trees,
         gain: gain_by_feature,
+        pool: std::sync::Arc::new(pool_cell),
     }
 }
 
