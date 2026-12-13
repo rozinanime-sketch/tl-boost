@@ -30,6 +30,7 @@ pub enum Objective {
     Logistic,
     LambdaRank,
     Regression,
+    Huber,
     Multiclass,
 }
 
@@ -81,6 +82,11 @@ pub struct Params {
     pub goss_top: f32,
     /// GOSS: доля остальных строк (или групп), домножаемых на (1 - goss_top) / goss_other.
     pub goss_other: f32,
+    /// Порог δ для Pseudo-Huber loss (при Objective::Huber).
+    pub huber_delta: f32,
+    /// Симметричные деревья (Oblivious Trees, как в CatBoost): один сплит на весь уровень,
+    /// branchless инференс по булевой битовой маске.
+    pub symmetric: bool,
     /// Затравка для выбора строк и признаков.
     pub seed: u64,
 }
@@ -100,6 +106,8 @@ impl Default for Params {
             colsample: 1.0,
             goss_top: 1.0,
             goss_other: 1.0,
+            huber_delta: 1.0,
+            symmetric: false,
             seed: 1,
         }
     }
@@ -114,32 +122,57 @@ enum Node {
 }
 
 #[derive(Clone, Debug)]
-struct Tree {
-    nodes: Vec<Node>,
+struct SymSplit {
+    feature: usize,
+    threshold: f32,
+    cat_mask: u128,
+    default_left: bool,
+}
+
+#[inline]
+fn split_go_left(v: f32, threshold: f32, cat_mask: u128, default_left: bool) -> bool {
+    if v.is_nan() {
+        default_left
+    } else if cat_mask != 0 {
+        let c = v as i64;
+        if (0..128).contains(&c) {
+            ((cat_mask >> (c as u32)) & 1) != 0
+        } else {
+            default_left
+        }
+    } else {
+        v <= threshold
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Tree {
+    Standard { nodes: Vec<Node> },
+    Symmetric { levels: Vec<SymSplit>, leaves: Vec<f32> },
 }
 
 impl Tree {
     fn predict(&self, row: &[f32]) -> f32 {
-        let mut i = 0;
-        loop {
-            match self.nodes[i] {
-                Node::Leaf(v) => return v,
-                Node::Split { feature, threshold, cat_mask, left, right, default_left } => {
-                    let v = row[feature];
-                    let go_left = if v.is_nan() {
-                        default_left
-                    } else if cat_mask != 0 {
-                        let c = v as i64;
-                        if (0..128).contains(&c) {
-                            ((cat_mask >> (c as u32)) & 1) != 0
-                        } else {
-                            default_left
+        match self {
+            Tree::Standard { nodes } => {
+                let mut i = 0;
+                loop {
+                    match nodes[i] {
+                        Node::Leaf(v) => return v,
+                        Node::Split { feature, threshold, cat_mask, left, right, default_left } => {
+                            let go_left = split_go_left(row[feature], threshold, cat_mask, default_left);
+                            i = if go_left { left } else { right };
                         }
-                    } else {
-                        v <= threshold
-                    };
-                    i = if go_left { left } else { right };
+                    }
                 }
+            }
+            Tree::Symmetric { levels, leaves } => {
+                let mut idx = 0usize;
+                for lv in levels {
+                    let go_left = split_go_left(row[lv.feature], lv.threshold, lv.cat_mask, lv.default_left);
+                    idx = (idx << 1) | usize::from(!go_left);
+                }
+                leaves[idx]
             }
         }
     }
@@ -235,6 +268,7 @@ impl Model {
             Objective::Logistic => "logistic",
             Objective::LambdaRank => "lambdarank",
             Objective::Regression => "regression",
+            Objective::Huber => "huber",
             Objective::Multiclass => "multiclass",
         };
         writeln!(s, "objective {obj}").unwrap();
@@ -245,21 +279,38 @@ impl Model {
         writeln!(s, "gain {}", self.gain.iter().map(|g| g.to_string()).collect::<Vec<_>>().join(" ")).unwrap();
         writeln!(s, "base {}", self.base).unwrap();
         for t in &self.trees {
-            let nodes: Vec<String> = t
-                .nodes
-                .iter()
-                .map(|n| match n {
-                    Node::Leaf(v) => format!("L{v}"),
-                    Node::Split { feature, threshold, cat_mask, left, right, default_left } => {
-                        if *cat_mask != 0 {
-                            format!("C{feature},{cat_mask},{left},{right},{}", *default_left as u8)
-                        } else {
-                            format!("S{feature},{threshold},{left},{right},{}", *default_left as u8)
-                        }
-                    }
-                })
-                .collect();
-            writeln!(s, "tree {}", nodes.join(" ")).unwrap();
+            match t {
+                Tree::Standard { nodes } => {
+                    let parts: Vec<String> = nodes
+                        .iter()
+                        .map(|n| match n {
+                            Node::Leaf(v) => format!("L{v}"),
+                            Node::Split { feature, threshold, cat_mask, left, right, default_left } => {
+                                if *cat_mask != 0 {
+                                    format!("C{feature},{cat_mask},{left},{right},{}", *default_left as u8)
+                                } else {
+                                    format!("S{feature},{threshold},{left},{right},{}", *default_left as u8)
+                                }
+                            }
+                        })
+                        .collect();
+                    writeln!(s, "tree {}", parts.join(" ")).unwrap();
+                }
+                Tree::Symmetric { levels, leaves } => {
+                    let lvs: Vec<String> = levels
+                        .iter()
+                        .map(|lv| {
+                            if lv.cat_mask != 0 {
+                                format!("C{},{},{}", lv.feature, lv.cat_mask, lv.default_left as u8)
+                            } else {
+                                format!("S{},{},{}", lv.feature, lv.threshold, lv.default_left as u8)
+                            }
+                        })
+                        .collect();
+                    let lfs: Vec<String> = leaves.iter().map(|v| v.to_string()).collect();
+                    writeln!(s, "sym {} | {}", lvs.join(" "), lfs.join(" ")).unwrap();
+                }
+            }
         }
         s
     }
@@ -277,6 +328,7 @@ impl Model {
             "logistic" => Objective::Logistic,
             "lambdarank" => Objective::LambdaRank,
             "regression" => Objective::Regression,
+            "huber" => Objective::Huber,
             "multiclass" => Objective::Multiclass,
             o => return Err(format!("unknown objective {o}")),
         };
@@ -291,6 +343,43 @@ impl Model {
         let bad = |l: &str| format!("bad node in {l}");
         let mut trees = Vec::new();
         for l in lines.filter(|l| !l.is_empty()) {
+            if let Some(body) = l.strip_prefix("sym ") {
+                let (lvs_str, lfs_str) = body.split_once(" | ").ok_or_else(|| bad(l))?;
+                let mut levels = Vec::new();
+                for tok in lvs_str.split_whitespace() {
+                    if let Some(rest) = tok.strip_prefix('C') {
+                        let p: Vec<&str> = rest.split(',').collect();
+                        if p.len() != 3 {
+                            return Err(bad(l));
+                        }
+                        levels.push(SymSplit {
+                            feature: p[0].parse().map_err(|_| bad(l))?,
+                            threshold: 0.0,
+                            cat_mask: p[1].parse().map_err(|_| bad(l))?,
+                            default_left: p[2] != "0",
+                        });
+                    } else if let Some(rest) = tok.strip_prefix('S') {
+                        let p: Vec<&str> = rest.split(',').collect();
+                        if p.len() != 3 {
+                            return Err(bad(l));
+                        }
+                        levels.push(SymSplit {
+                            feature: p[0].parse().map_err(|_| bad(l))?,
+                            threshold: p[1].parse().map_err(|_| bad(l))?,
+                            cat_mask: 0,
+                            default_left: p[2] != "0",
+                        });
+                    } else {
+                        return Err(bad(l));
+                    }
+                }
+                let leaves: Vec<f32> = lfs_str
+                    .split_whitespace()
+                    .map(|v| v.parse().map_err(|_| bad(l)))
+                    .collect::<Result<_, _>>()?;
+                trees.push(Tree::Symmetric { levels, leaves });
+                continue;
+            }
             let body = l.strip_prefix("tree ").ok_or_else(|| bad(l))?;
             let mut nodes = Vec::new();
             for tok in body.split_whitespace() {
@@ -324,7 +413,7 @@ impl Model {
                     }
                 });
             }
-            trees.push(Tree { nodes });
+            trees.push(Tree::Standard { nodes });
         }
         Ok(Model { objective, feature_names, base, n_classes, trees, gain })
     }
@@ -633,6 +722,18 @@ fn eval_loss(objective: Objective, val: &Dataset, pred: &[f32], n_classes: usize
             let sum: f32 = val.y.iter().zip(pred.iter()).map(|(&y, &p)| (p - y).powi(2)).sum();
             sum / val.n().max(1) as f32
         }
+        Objective::Huber => {
+            let sum: f32 = val
+                .y
+                .iter()
+                .zip(pred.iter())
+                .map(|(&y, &p)| {
+                    let r = p - y;
+                    (1.0 + r * r).sqrt() - 1.0
+                })
+                .sum();
+            sum / val.n().max(1) as f32
+        }
         Objective::LambdaRank => -ndcg_at(pred, &val.y, &val.groups, 3),
         Objective::Multiclass => {
             let eps = 1e-7f32;
@@ -823,7 +924,7 @@ fn train_inner(
             (p / (1.0 - p)).ln()
         }
         Objective::LambdaRank | Objective::Multiclass => 0.0,
-        Objective::Regression => {
+        Objective::Regression | Objective::Huber => {
             let (mut sw, mut sy) = (0.0f64, 0.0f64);
             for i in 0..n {
                 let w = if has_weights { options.weights[i] as f64 } else { 1.0 };
@@ -841,7 +942,7 @@ fn train_inner(
     // начало каждой группы: подвыборка у LambdaRank — целыми группами (пары — внутри групп)
     let units: Vec<(usize, usize)> = match objective {
         Objective::LambdaRank => data.groups.iter().scan(0, |s, &len| { *s += len; Some((*s - len, *s)) }).collect(),
-        Objective::Logistic | Objective::Regression | Objective::Multiclass => (0..n).map(|i| (i, i + 1)).collect(),
+        Objective::Logistic | Objective::Regression | Objective::Huber | Objective::Multiclass => (0..n).map(|i| (i, i + 1)).collect(),
     };
     let mut in_sample = vec![true; n];
     let use_goss = params.goss_top < 1.0 && params.goss_other > 0.0 && units.len() >= 16 && objective != Objective::Multiclass;
@@ -912,7 +1013,11 @@ fn train_inner(
                 } else {
                     rows.extend(0..n as u32);
                 }
-                let tree = grow(&pool, &hscratch, &cols, &g, &h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut class_pred);
+                let tree = if params.symmetric {
+                    grow_symmetric(&pool, &hscratch, &cols, &g, &h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut class_pred)
+                } else {
+                    grow(&pool, &hscratch, &cols, &g, &h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut class_pred)
+                };
                 if params.subsample < 1.0 {
                     for i in (0..n).filter(|&i| !in_sample[i]) {
                         class_pred[i] += tree.predict(data.row(i));
@@ -949,6 +1054,17 @@ fn train_inner(
                         let w = if has_weights { options.weights[i] } else { 1.0 };
                         g[i] = (pred[i] - data.y[i]) * w;
                         h[i] = w.max(1e-6);
+                    }
+                }
+                Objective::Huber => {
+                    let delta = params.huber_delta.max(1e-4);
+                    for i in 0..n {
+                        let w = if has_weights { options.weights[i] } else { 1.0 };
+                        let r = pred[i] - data.y[i];
+                        let q = 1.0 + (r / delta).powi(2);
+                        let qs = q.sqrt();
+                        g[i] = (r / qs) * w;
+                        h[i] = (1.0 / (q * qs)).max(1e-6) * w;
                     }
                 }
                 Objective::Multiclass => unreachable!(),
@@ -990,7 +1106,11 @@ fn train_inner(
             } else {
                 rows.extend(0..n as u32);
             }
-            let tree = grow(&pool, &hscratch, &cols, &g, &h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut pred);
+            let tree = if params.symmetric {
+                grow_symmetric(&pool, &hscratch, &cols, &g, &h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut pred)
+            } else {
+                grow(&pool, &hscratch, &cols, &g, &h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut pred)
+            };
             // строки вне подвыборки — обычным проходом по дереву (для больших данных — параллельно)
             if use_goss || params.subsample < 1.0 {
                 if n >= 8192 {
@@ -1484,7 +1604,155 @@ fn grow(
         nodes[node] = Node::Leaf(v);
         add(pred, &rows[a..b], v);
     }
-    Tree { nodes }
+    Tree::Standard { nodes }
+}
+
+/// Симметричное (Oblivious) дерево: все узлы уровня делятся по одной паре (признак, порог).
+#[allow(clippy::too_many_arguments)]
+fn grow_symmetric(
+    pool: &ThreadPool,
+    hscratch: &HistScratch,
+    c: &Columns,
+    g: &[f32],
+    h: &[f32],
+    p: &Params,
+    rows: &mut [u32],
+    spare: &mut Vec<u32>,
+    features: &[bool],
+    gain_by_feature: &mut [f64],
+    pred: &mut [f32],
+) -> Tree {
+    let (bins, n, len) = (c.bins, g.len(), rows.len());
+    let leaf = |gs: f64, hs: f64| (-soft_thresh(gs, p.alpha as f64) / (hs + p.lambda as f64)) as f32 * p.learning_rate;
+    spare.resize(len, 0);
+    let root = histograms(pool, hscratch, c, g, h, &[&rows[..]]).pop().expect("one job");
+    let mut frontier: Vec<(usize, usize, Hist)> = vec![(0, len, root)];
+    let mut levels: Vec<SymSplit> = Vec::with_capacity(p.depth);
+
+    for _ in 0..p.depth {
+        let Some((f, bin, default_left, gain)) = best_symmetric_split(c, &frontier, p, features) else {
+            break;
+        };
+        gain_by_feature[f] += gain;
+        let col = &c.x_col[f * n..(f + 1) * n];
+        let nan_bin = c.orig_n_bins[f] - 1;
+        let mut split = Vec::with_capacity(frontier.len());
+        for (a, b, hist) in frontier {
+            let (mut m, mut k) = (a, 0);
+            for t in a..b {
+                let i = rows[t];
+                let cb = col[i as usize] as usize;
+                let go_left = if cb == nan_bin { default_left } else { cb <= bin };
+                if go_left {
+                    rows[m] = i;
+                    m += 1;
+                } else {
+                    spare[k] = i;
+                    k += 1;
+                }
+            }
+            rows[m..b].copy_from_slice(&spare[..k]);
+            split.push((a, m, b, hist, m - a <= b - m));
+        }
+        levels.push(SymSplit { feature: f, threshold: c.edges[f][bin], cat_mask: 0, default_left });
+        let small: Vec<&[u32]> =
+            split.iter().map(|&(a, m, b, _, left)| if left { &rows[a..m] } else { &rows[m..b] }).collect();
+        let small = histograms(pool, hscratch, c, g, h, &small);
+        frontier = Vec::with_capacity(split.len() * 2);
+        for ((a, m, b, mut hist, left), hs) in split.into_iter().zip(small) {
+            for (pa, sb) in hist.iter_mut().zip(&hs) {
+                pa.0 -= sb.0;
+                pa.1 -= sb.1;
+            }
+            let (hl_, hr_) = if left { (hs, hist) } else { (hist, hs) };
+            frontier.push((a, m, hl_));
+            frontier.push((m, b, hr_));
+        }
+    }
+
+    let mut leaves = Vec::with_capacity(frontier.len());
+    for (a, b, hist) in frontier {
+        let (gt, ht) = totals(bins, &hist);
+        let v = leaf(gt, ht);
+        leaves.push(v);
+        for &i in &rows[a..b] {
+            pred[i as usize] += v;
+        }
+    }
+    Tree::Symmetric { levels, leaves }
+}
+
+fn best_symmetric_split(
+    c: &Columns,
+    frontier: &[(usize, usize, Hist)],
+    p: &Params,
+    features: &[bool],
+) -> Option<(usize, usize, bool, f64)> {
+    let bins = c.bins;
+    let (lambda, alpha, gamma) = (p.lambda as f64, p.alpha as f64, p.min_split_gain as f64);
+    let min_h = p.min_child_hessian as f64;
+    let node_totals: Vec<(f64, f64, f64)> = frontier
+        .iter()
+        .map(|(_, _, h)| {
+            let (gt, ht) = totals(bins, h);
+            let gs = soft_thresh(gt, alpha);
+            (gt, ht, gs * gs / (ht + lambda))
+        })
+        .collect();
+    let mut best: Option<(usize, usize, bool, f64)> = None;
+    for f in 0..c.orig_d {
+        let nb = c.orig_n_bins[f];
+        if nb < 3 || !features[f] || c.cat_counts[f] > 0 || c.efb.is_some_and(|e| e.feat_to_col[f].1.is_some()) {
+            continue;
+        }
+        let col_idx = c.efb.map_or(f, |e| e.feat_to_col[f].0);
+        let off = bins.offset[col_idx];
+        let mut gl_state = vec![(0.0f64, 0.0f64); frontier.len()];
+        for bin in 0..nb - 2 {
+            let mut gain_left = 0.0f64;
+            let mut gain_right = 0.0f64;
+            let mut any_left = false;
+            let mut any_right = false;
+            for (u_idx, (_, _, hist)) in frontier.iter().enumerate() {
+                let row = &hist[off..off + nb];
+                gl_state[u_idx].0 += row[bin].0;
+                gl_state[u_idx].1 += row[bin].1;
+                let (gt, ht, parent) = node_totals[u_idx];
+                let (nan_g, nan_h) = row[nb - 1];
+                let (gl0, hl0) = (gl_state[u_idx].0 + nan_g, gl_state[u_idx].1 + nan_h);
+                let (gr0, hr0) = (gt - gl0, ht - hl0);
+                if hl0 >= min_h && hr0 >= min_h {
+                    let g = soft_thresh(gl0, alpha).powi(2) / (hl0 + lambda)
+                        + soft_thresh(gr0, alpha).powi(2) / (hr0 + lambda)
+                        - parent
+                        - gamma;
+                    if g > 0.0 {
+                        gain_left += g;
+                        any_left = true;
+                    }
+                }
+                let (gl1, hl1) = gl_state[u_idx];
+                let (gr1, hr1) = (gt - gl1, ht - hl1);
+                if hl1 >= min_h && hr1 >= min_h {
+                    let g = soft_thresh(gl1, alpha).powi(2) / (hl1 + lambda)
+                        + soft_thresh(gr1, alpha).powi(2) / (hr1 + lambda)
+                        - parent
+                        - gamma;
+                    if g > 0.0 {
+                        gain_right += g;
+                        any_right = true;
+                    }
+                }
+            }
+            if any_left && gain_left > 1e-9 && best.is_none_or(|(_, _, _, b)| gain_left > b) {
+                best = Some((f, bin, true, gain_left));
+            }
+            if any_right && gain_right > 1e-9 && best.is_none_or(|(_, _, _, b)| gain_right > b) {
+                best = Some((f, bin, false, gain_right));
+            }
+        }
+    }
+    best
 }
 
 /// Σg и Σh узла — по корзинам первого признака (каждая строка лежит ровно в одной).

@@ -263,3 +263,40 @@ fn categorical_127_category_does_not_collide_with_nan_bin() {
     assert!(m.probability(&[127.0, 1.0]) > 0.7);
     assert!(m.probability(&[0.0, 1.0]) < 0.3);
 }
+
+#[test]
+fn symmetric_trees_learn_xor_and_roundtrip() {
+    let (tr, te) = (xor(2000, 31), xor(500, 32));
+    let p = Params { trees: 80, depth: 3, symmetric: true, ..Params::default() };
+    let m = train(&tr, Objective::Logistic, &p, &["a", "b", "noise"]);
+    let acc = (0..te.n()).filter(|&i| (m.probability(te.row(i)) > 0.5) == (te.y[i] > 0.5)).count() as f32 / te.n() as f32;
+    assert!(acc > 0.95, "symmetric acc {acc}");
+    let back = Model::load(&m.save()).unwrap();
+    for i in 0..te.n() {
+        assert_eq!(back.predict(te.row(i)), m.predict(te.row(i)));
+    }
+}
+
+#[test]
+fn huber_regression_resists_outliers() {
+    let mut r = Lcg(88);
+    let mut make = |n: usize, with_outliers: bool| -> Dataset {
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        for i in 0..n {
+            let a = r.next();
+            let mut val = 2.0 * a + 1.0;
+            if with_outliers && i % 20 == 0 {
+                val += 50.0;
+            }
+            x.push(a);
+            y.push(val);
+        }
+        Dataset { x, d: 1, y, groups: Vec::new() }
+    };
+    let (tr, te) = (make(800, true), make(200, false));
+    let p = Params { trees: 80, depth: 3, huber_delta: 0.5, ..Params::default() };
+    let mh = train(&tr, Objective::Huber, &p, &["x"]);
+    let mae: f32 = (0..te.n()).map(|i| (mh.predict(te.row(i)) - te.y[i]).abs()).sum::<f32>() / te.n() as f32;
+    assert!(mae < 0.25, "huber mae {mae}");
+}
