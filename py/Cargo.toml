@@ -10,3 +10,4 @@ crate-type = ["cdylib"]
 [dependencies]
 tl-boost = { path = ".." }
 pyo3 = { version = "0.24", features = ["extension-module", "abi3-py311"] }
+numpy = "0.24"

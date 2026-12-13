@@ -17,8 +17,9 @@ Extracted from [tinyllm](https://github.com/rozinanime-sketch/tinyllm) as a stan
 * **Tree growth modes:** level-wise (`depth`), **leaf-wise** (`max_leaves`), and **symmetric / oblivious trees** (`symmetric: true`).
 * **Histogram binning + LightGBM-style subtraction + EFB:** builds compact `(f32, f32)` histograms (8B/bin, matching `Bin<f32>`, with `f64` split-gain accumulation) only for the smaller child node (`parent - smaller_child`) with pre-allocated scratch arena and Exclusive Feature Bundling (`EFB`), plus compact 16-byte tree nodes for cache-friendly AVX2 `predict_batch` (including mixed numeric + categorical trees).
 * **Missing value (`NaN`) & categorical features:** learns optimal `default_left` direction and optimal subset splits (`g / (h + λ)` ordering) per split.
-* **Sample weights & regularization:** `TrainOptions { weights, categorical }`, L2 (`lambda`), L1 (`alpha` soft-thresholding), `min_split_gain` ($\gamma$), `min_child_hessian`, `subsample`, `colsample`, **GOSS** (`goss_top`, `goss_other`), and **MVS** (`mvs: true`, `mvs_reg`, with `p >= 0.05` stability clamp).
-* **Python bindings (`py/`):** optional `PyO3` / `maturin` package (`pip install ./py`) keeping the core Rust crate 100% dependency-free.
+* **Sample weights, monotone constraints & regularization:** `TrainOptions { weights, categorical, monotone_constraints }`, L2 (`lambda`), L1 (`alpha` soft-thresholding), `min_split_gain` ($\gamma$), `min_child_hessian`, `subsample`, `colsample`, `colsample_bynode`, `path_smoothing`, **GOSS** (`goss_top`, `goss_other`), and **MVS** (`mvs: true`, `mvs_reg`, with `p >= 0.05` stability clamp).
+* **Exact TreeSHAP:** `Model::predict_contribs` / `predict_contribs_batch` (and `shap_values` in Python) returning per-feature contributions + bias summing to `predict(row)`.
+* **Python bindings (`py/`):** optional `PyO3` / `maturin` package (`pip install ./py`) returning `numpy.ndarray` directly while keeping the core Rust crate 100% dependency-free.
 * **Early stopping:** `train_with_early_stopping` with validation dataset and `patience`.
 * **Deterministic multithreading:** `std::thread::scope` with fixed reduction order for bit-exact reproducibility by `seed` (or optional `--features rayon`).
 * **Human-readable serialization:** `Model::save()` / `Model::load()`.

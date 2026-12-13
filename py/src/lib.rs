@@ -1,3 +1,4 @@
+use numpy::{PyArray1, PyArray2, PyArrayMethods};
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -77,6 +78,8 @@ impl TLBooster {
         bins = 64,
         subsample = 1.0,
         colsample = 1.0,
+        colsample_bynode = 1.0,
+        path_smoothing = 0.0,
         goss_top = 1.0,
         goss_other = 1.0,
         max_leaves = 0,
@@ -96,6 +99,8 @@ impl TLBooster {
         bins: usize,
         subsample: f32,
         colsample: f32,
+        colsample_bynode: f32,
+        path_smoothing: f32,
         goss_top: f32,
         goss_other: f32,
         max_leaves: usize,
@@ -114,6 +119,8 @@ impl TLBooster {
             bins,
             subsample,
             colsample,
+            colsample_bynode,
+            path_smoothing,
             goss_top,
             goss_other,
             max_leaves,
@@ -129,7 +136,7 @@ impl TLBooster {
         })
     }
 
-    #[pyo3(signature = (x, y, groups = None, weights = None, categorical = None, feature_names = None))]
+    #[pyo3(signature = (x, y, groups = None, weights = None, categorical = None, monotone_constraints = None, feature_names = None))]
     #[allow(clippy::too_many_arguments)]
     fn fit(
         &mut self,
@@ -139,6 +146,7 @@ impl TLBooster {
         groups: Option<Vec<usize>>,
         weights: Option<Vec<f32>>,
         categorical: Option<Vec<bool>>,
+        monotone_constraints: Option<Vec<i8>>,
         feature_names: Option<Vec<String>>,
     ) -> PyResult<()> {
         let (flat, d) = extract_x(py, x)?;
@@ -166,25 +174,30 @@ impl TLBooster {
         if !cat.is_empty() && cat.len() != d {
             return Err(PyValueError::new_err("categorical length must match number of columns"));
         }
+        let mono = monotone_constraints.unwrap_or_default();
+        if !mono.is_empty() && mono.len() != d {
+            return Err(PyValueError::new_err("monotone_constraints length must match number of columns"));
+        }
         let opts = TrainOptions {
             weights: &w,
             categorical: &cat,
+            monotone_constraints: &mono,
         };
         self.n_features = d;
         self.model = Some(train_with_options(&ds, self.objective, &self.params, &name_refs, opts));
         Ok(())
     }
 
-    fn predict(&self, py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
+    fn predict<'py>(&self, py: Python<'py>, x: &Bound<'_, PyAny>) -> PyResult<Bound<'py, PyArray1<f32>>> {
         let m = self.model.as_ref().ok_or_else(|| PyValueError::new_err("model is not fitted"))?;
         let (flat, d) = extract_x(py, x)?;
         if d != self.n_features {
             return Err(PyValueError::new_err("feature count mismatch"));
         }
-        Ok(m.predict_batch(&flat, d))
+        Ok(PyArray1::from_vec(py, m.predict_batch(&flat, d)))
     }
 
-    fn predict_proba(&self, py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<f32>>> {
+    fn predict_proba<'py>(&self, py: Python<'py>, x: &Bound<'_, PyAny>) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let m = self.model.as_ref().ok_or_else(|| PyValueError::new_err("model is not fitted"))?;
         let (flat, d) = extract_x(py, x)?;
         if d != self.n_features {
@@ -193,7 +206,23 @@ impl TLBooster {
         let flat_p = m.predict_proba_batch(&flat, d);
         let n = flat.len() / d;
         let nc = flat_p.len().checked_div(n).unwrap_or(0);
-        Ok(flat_p.chunks_exact(nc).map(|r| r.to_vec()).collect())
+        PyArray1::from_vec(py, flat_p)
+            .reshape([n, nc])
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    fn shap_values<'py>(&self, py: Python<'py>, x: &Bound<'_, PyAny>) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        let m = self.model.as_ref().ok_or_else(|| PyValueError::new_err("model is not fitted"))?;
+        let (flat, d) = extract_x(py, x)?;
+        if d != self.n_features {
+            return Err(PyValueError::new_err("feature count mismatch"));
+        }
+        let flat_s = m.predict_contribs_batch(&flat, d);
+        let n = flat.len() / d;
+        let stride = flat_s.len().checked_div(n).unwrap_or(0);
+        PyArray1::from_vec(py, flat_s)
+            .reshape([n, stride])
+            .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     fn save(&self) -> PyResult<String> {

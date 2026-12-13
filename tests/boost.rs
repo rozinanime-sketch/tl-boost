@@ -213,7 +213,7 @@ fn categorical_split_and_sample_weights_work() {
     };
     let ((tr, w), (te, _)) = (make(1200), make(300));
     let p = Params { trees: 20, depth: 2, ..Params::default() };
-    let opts = TrainOptions { weights: &w, categorical: &[true, false] };
+    let opts = TrainOptions { weights: &w, categorical: &[true, false], ..Default::default() };
     let m = train_with_options(&tr, Objective::Logistic, &p, &["cat", "noise"], opts);
     let acc = (0..te.n()).filter(|&i| (m.probability(te.row(i)) > 0.5) == (te.y[i] > 0.5)).count() as f32 / te.n() as f32;
     assert!(acc > 0.98, "categorical acc {acc}");
@@ -263,7 +263,7 @@ fn categorical_127_category_does_not_collide_with_nan_bin() {
     }
     let ds = Dataset { x, d: 2, y, groups: Vec::new() };
     let p = Params { trees: 10, depth: 2, min_child_hessian: 0.1, ..Params::default() };
-    let m = train_with_options(&ds, Objective::Logistic, &p, &["cat", "num"], TrainOptions { weights: &[], categorical: &[true, false] });
+    let m = train_with_options(&ds, Objective::Logistic, &p, &["cat", "num"], TrainOptions { weights: &[], categorical: &[true, false], ..Default::default() });
     assert!(m.probability(&[127.0, 1.0]) > 0.7);
     assert!(m.probability(&[0.0, 1.0]) < 0.3);
 }
@@ -372,6 +372,7 @@ fn predict_batch_matches_predict_with_categorical_and_nan() {
     let opts = tl_boost::TrainOptions {
         weights: &[],
         categorical: &[true, false, false],
+        ..Default::default()
     };
     let m = tl_boost::train_with_options(
         &ds,
@@ -433,6 +434,7 @@ fn efb_categorical_mvs_nan_combination() {
     let opts = tl_boost::TrainOptions {
         weights: &[],
         categorical: &[false, false, false, false, true, false],
+        ..Default::default()
     };
     let p = Params {
         trees: 35,
@@ -496,7 +498,7 @@ fn weighted_quantile_uses_sample_weights() {
         groups: Vec::new(),
     };
     let unweighted = train(&ds, Objective::Quantile, &Params { trees: 1, depth: 1, quantile: 0.5, min_child_hessian: 100.0, ..Params::default() }, &["x"]);
-    let opts = tl_boost::TrainOptions { weights: &[1.0, 1.0, 1.0, 10.0], categorical: &[] };
+    let opts = tl_boost::TrainOptions { weights: &[1.0, 1.0, 1.0, 10.0], categorical: &[], ..Default::default() };
     let weighted = tl_boost::train_with_options(
         &ds,
         Objective::Quantile,
@@ -540,4 +542,71 @@ fn deterministic_training_on_large_dataset() {
     let m1 = train(&ds, Objective::Logistic, &p, &["a", "b", "c"]);
     let m2 = train(&ds, Objective::Logistic, &p, &["a", "b", "c"]);
     assert_eq!(m1.save(), m2.save());
+}
+
+#[test]
+fn colsample_bynode_and_path_smoothing_work() {
+    let (tr, te) = (xor(1500, 91), xor(400, 92));
+    let p = Params {
+        trees: 60,
+        depth: 4,
+        colsample_bynode: 0.7,
+        path_smoothing: 5.0,
+        ..Params::default()
+    };
+    let m = train(&tr, Objective::Logistic, &p, &["a", "b", "c"]);
+    let acc = (0..te.n()).filter(|&i| (m.probability(te.row(i)) > 0.5) == (te.y[i] > 0.5)).count() as f32 / te.n() as f32;
+    assert!(acc > 0.90, "acc={acc}");
+}
+
+#[test]
+fn monotone_constraints_enforced() {
+    let mut r = Lcg(404);
+    let n = 600;
+    let mut x = Vec::with_capacity(n * 2);
+    let mut y = Vec::with_capacity(n);
+    for _ in 0..n {
+        let a = r.next() * 10.0;
+        let b = r.next() * 10.0;
+        let noise = (r.next() - 0.5) * 4.0;
+        x.extend_from_slice(&[a, b]);
+        y.push(2.0 * a - b + noise);
+    }
+    let ds = Dataset { x, d: 2, y, groups: Vec::new() };
+    let opts = TrainOptions { monotone_constraints: &[1, -1], ..Default::default() };
+    let m = train_with_options(&ds, Objective::Regression, &Params { trees: 50, depth: 4, ..Params::default() }, &["inc", "dec"], opts);
+    // При фиксированном b предсказание не убывает с ростом a, и не возрастает с ростом b при фиксированном a.
+    let mut prev_a = f32::NEG_INFINITY;
+    for step in 0..=20 {
+        let a = step as f32 * 0.5;
+        let p = m.predict(&[a, 5.0]);
+        assert!(p >= prev_a - 1e-5, "non-monotone inc at a={a}: {p} < {prev_a}");
+        prev_a = p;
+    }
+    let mut prev_b = f32::INFINITY;
+    for step in 0..=20 {
+        let b = step as f32 * 0.5;
+        let p = m.predict(&[5.0, b]);
+        assert!(p <= prev_b + 1e-5, "non-monotone dec at b={b}: {p} > {prev_b}");
+        prev_b = p;
+    }
+}
+
+#[test]
+fn tree_shap_contribs_sum_to_prediction() {
+    let ds = xor(800, 606);
+    for symmetric in [false, true] {
+        let m = train(&ds, Objective::Logistic, &Params { trees: 20, depth: 3, symmetric, ..Params::default() }, &["a", "b", "c"]);
+        for i in 0..20 {
+            let row = ds.row(i);
+            let pred = m.predict(row);
+            let contribs = m.predict_contribs(row);
+            assert_eq!(contribs.len(), 4);
+            let sum: f32 = contribs.iter().sum();
+            assert!((sum - pred).abs() < 1e-4, "sym={symmetric} sum={sum} pred={pred}");
+        }
+        let batch = m.predict_contribs_batch(&ds.x[..30], 3);
+        assert_eq!(batch.len(), 10 * 4);
+        assert_eq!(&batch[..4], m.predict_contribs(ds.row(0)).as_slice());
+    }
 }

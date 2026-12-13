@@ -35,11 +35,13 @@ pub enum Objective {
     Multiclass,
 }
 
-/// Дополнительные опции обучения: веса примеров и список категориальных признаков.
+/// Дополнительные опции обучения: веса примеров, категориальные признаки и монотонные ограничения.
 #[derive(Clone, Copy, Default)]
 pub struct TrainOptions<'a> {
     pub weights: &'a [f32],
     pub categorical: &'a [bool],
+    /// Монотонные ограничения по признакам: `1` (не убывает), `-1` (не возрастает), `0` (без ограничений).
+    pub monotone_constraints: &'a [i8],
 }
 
 /// Обучающие данные: `x` — n строк по `d` признаков подряд, `y` — метки,
@@ -79,6 +81,10 @@ pub struct Params {
     pub subsample: f32,
     /// Доля признаков, среди которых ищется разбиение у каждого дерева; 1 — все.
     pub colsample: f32,
+    /// Доля признаков, среди которых ищется разбиение в каждом узле (per-node); 1 — все.
+    pub colsample_bynode: f32,
+    /// Сглаживание листьев к родителю (LightGBM `path_smoothing`, 0.0 — выкл.).
+    pub path_smoothing: f32,
     /// GOSS: доля строк (или групп) с наибольшим |g|, оставляемых целиком (1.0 — выключен; для single-output задач, не Multiclass).
     pub goss_top: f32,
     /// GOSS: доля остальных строк (или групп), домножаемых на (1 - goss_top) / goss_other.
@@ -116,6 +122,8 @@ impl Default for Params {
             bins: 64,
             subsample: 1.0,
             colsample: 1.0,
+            colsample_bynode: 1.0,
+            path_smoothing: 0.0,
             goss_top: 1.0,
             goss_other: 1.0,
             huber_delta: 1.0,
@@ -340,6 +348,158 @@ impl Tree {
                 self.predict(r(4)), self.predict(r(5)), self.predict(r(6)), self.predict(r(7)),
             ],
         }
+    }
+
+    fn shap_values(&self, row: &[f32], phi: &mut [f64]) -> f64 {
+        #[derive(Clone, Copy)]
+        struct PathElem {
+            feature: usize,
+            zero_frac: f64,
+            one_frac: f64,
+            pweight: f64,
+        }
+        fn extend(path: &mut Vec<PathElem>, zero_frac: f64, one_frac: f64, feature: usize) {
+            let depth = path.len();
+            path.push(PathElem {
+                feature,
+                zero_frac,
+                one_frac,
+                pweight: if depth == 0 { 1.0 } else { 0.0 },
+            });
+            for i in (0..depth).rev() {
+                path[i + 1].pweight += one_frac * path[i].pweight * (i + 1) as f64 / (depth + 1) as f64;
+                path[i].pweight = zero_frac * path[i].pweight * (depth - i) as f64 / (depth + 1) as f64;
+            }
+        }
+        fn unwind(path: &mut Vec<PathElem>, idx: usize) {
+            let n = path.len() - 1;
+            let (one_frac, zero_frac) = (path[idx].one_frac, path[idx].zero_frac);
+            let mut next_one = path[n].pweight;
+            if one_frac != 0.0 {
+                for i in (0..n).rev() {
+                    let tmp = path[i].pweight;
+                    path[i].pweight = next_one * (n + 1) as f64 / ((i + 1) as f64 * one_frac);
+                    next_one = tmp - path[i].pweight * zero_frac * (n - i) as f64 / (n + 1) as f64;
+                }
+            } else {
+                for i in (0..n).rev() {
+                    path[i].pweight = path[i].pweight * (n + 1) as f64 / (zero_frac * (n - i) as f64);
+                }
+            }
+            for i in idx..n {
+                path[i].feature = path[i + 1].feature;
+                path[i].zero_frac = path[i + 1].zero_frac;
+                path[i].one_frac = path[i + 1].one_frac;
+            }
+            path.pop();
+        }
+        fn unwound_sum(path: &[PathElem], idx: usize) -> f64 {
+            let n = path.len() - 1;
+            let (one_frac, zero_frac) = (path[idx].one_frac, path[idx].zero_frac);
+            let mut next_one = path[n].pweight;
+            let mut total = 0.0;
+            if one_frac != 0.0 {
+                for i in (0..n).rev() {
+                    let tmp = next_one * (n + 1) as f64 / ((i + 1) as f64 * one_frac);
+                    total += tmp;
+                    next_one = path[i].pweight - tmp * zero_frac * (n - i) as f64 / (n + 1) as f64;
+                }
+            } else {
+                for i in (0..n).rev() {
+                    total += path[i].pweight * (n + 1) as f64 / (zero_frac * (n - i) as f64);
+                }
+            }
+            total
+        }
+        struct ShapCtx<'a> {
+            row: &'a [f32],
+            phi: &'a mut [f64],
+            expected: f64,
+        }
+        fn walk_std(
+            nodes: &[Node],
+            cat_masks: &[u128],
+            u: usize,
+            cover: f64,
+            path: &[PathElem],
+            ctx: &mut ShapCtx<'_>,
+        ) {
+            let n = nodes[u];
+            if n.left == 0 {
+                let v = n.val() as f64;
+                ctx.expected += cover * v;
+                for i in 1..path.len() {
+                    let w = unwound_sum(path, i);
+                    ctx.phi[path[i].feature] += w * (path[i].one_frac - path[i].zero_frac) * v;
+                }
+                return;
+            }
+            let f = n.feature_idx();
+            let (thr, mask) = if n.is_cat() { (0.0, cat_masks[n.cat_idx()]) } else { (n.val(), 0) };
+            let go_left = split_go_left(ctx.row[f], thr, mask, n.default_left());
+            let (hot, cold) = if go_left { (n.left as usize, n.right as usize) } else { (n.right as usize, n.left as usize) };
+            let mut base_path = path.to_vec();
+            let (mut prev_z, mut prev_o) = (1.0, 1.0);
+            if let Some(pos) = base_path.iter().enumerate().skip(1).find(|(_, e)| e.feature == f).map(|(i, _)| i) {
+                prev_z = base_path[pos].zero_frac;
+                prev_o = base_path[pos].one_frac;
+                unwind(&mut base_path, pos);
+            }
+            let mut hot_path = base_path.clone();
+            extend(&mut hot_path, prev_z * 0.5, prev_o, f);
+            walk_std(nodes, cat_masks, hot, cover * 0.5, &hot_path, ctx);
+            let mut cold_path = base_path;
+            extend(&mut cold_path, prev_z * 0.5, 0.0, f);
+            walk_std(nodes, cat_masks, cold, cover * 0.5, &cold_path, ctx);
+        }
+        fn walk_sym(
+            levels: &[SymSplit],
+            leaves: &[f32],
+            depth: usize,
+            leaf_idx: usize,
+            cover: f64,
+            path: &[PathElem],
+            ctx: &mut ShapCtx<'_>,
+        ) {
+            if depth == levels.len() {
+                let v = leaves[leaf_idx] as f64;
+                ctx.expected += cover * v;
+                for i in 1..path.len() {
+                    let w = unwound_sum(path, i);
+                    ctx.phi[path[i].feature] += w * (path[i].one_frac - path[i].zero_frac) * v;
+                }
+                return;
+            }
+            let sp = &levels[depth];
+            let f = sp.feature;
+            let go_left = split_go_left(ctx.row[f], sp.threshold, sp.cat_mask, sp.default_left);
+            let (hot_idx, cold_idx) = if go_left {
+                (leaf_idx << 1, (leaf_idx << 1) | 1)
+            } else {
+                ((leaf_idx << 1) | 1, leaf_idx << 1)
+            };
+            let mut base_path = path.to_vec();
+            let (mut prev_z, mut prev_o) = (1.0, 1.0);
+            if let Some(pos) = base_path.iter().enumerate().skip(1).find(|(_, e)| e.feature == f).map(|(i, _)| i) {
+                prev_z = base_path[pos].zero_frac;
+                prev_o = base_path[pos].one_frac;
+                unwind(&mut base_path, pos);
+            }
+            let mut hot_path = base_path.clone();
+            extend(&mut hot_path, prev_z * 0.5, prev_o, f);
+            walk_sym(levels, leaves, depth + 1, hot_idx, cover * 0.5, &hot_path, ctx);
+            let mut cold_path = base_path;
+            extend(&mut cold_path, prev_z * 0.5, 0.0, f);
+            walk_sym(levels, leaves, depth + 1, cold_idx, cover * 0.5, &cold_path, ctx);
+        }
+        let mut init_path = Vec::with_capacity(16);
+        extend(&mut init_path, 1.0, 1.0, usize::MAX);
+        let mut ctx = ShapCtx { row, phi, expected: 0.0 };
+        match self {
+            Tree::Standard { nodes, cat_masks } => walk_std(nodes, cat_masks, 0, 1.0, &init_path, &mut ctx),
+            Tree::Symmetric { levels, leaves } => walk_sym(levels, leaves, 0, 0, 1.0, &init_path, &mut ctx),
+        }
+        ctx.expected
     }
 }
 
@@ -616,6 +776,70 @@ impl Model {
             });
         } else {
             run_block(x, &mut out);
+        }
+        out
+    }
+
+    /// Вклады признаков (TreeSHAP) для одной строки: возвращает `n_classes * (d + 1)` значений,
+    /// где для каждого класса последние значения — `bias`, а сумма `sum(phi[..d]) + bias == predict(row)`.
+    pub fn predict_contribs(&self, row: &[f32]) -> Vec<f32> {
+        let d = self.feature_names.len();
+        let nc = self.n_classes.max(1);
+        let mut out = vec![0.0f32; nc * (d + 1)];
+        let mut phi = vec![0.0f64; d];
+        for c in 0..nc {
+            phi.fill(0.0);
+            let base_v = if self.n_classes <= 1 {
+                self.base as f64
+            } else {
+                self.class_base.get(c).copied().unwrap_or(self.base) as f64
+            };
+            let mut bias = base_v;
+            for t in self.trees.iter().skip(c).step_by(nc) {
+                bias += t.shap_values(row, &mut phi);
+            }
+            let off = c * (d + 1);
+            for f in 0..d {
+                out[off + f] = phi[f] as f32;
+            }
+            out[off + d] = bias as f32;
+        }
+        out
+    }
+
+    /// Батчевый расчёт TreeSHAP для `n` строк (`x` длины `n * d`).
+    pub fn predict_contribs_batch(&self, x: &[f32], d: usize) -> Vec<f32> {
+        let n = x.len().checked_div(d).unwrap_or(0);
+        let nc = self.n_classes.max(1);
+        let stride = nc * (d + 1);
+        let mut out = vec![0.0f32; n * stride];
+        if n >= 128 {
+            let t = threads();
+            #[derive(Clone, Copy)]
+            struct OutPtr(*mut f32);
+            unsafe impl Send for OutPtr {}
+            unsafe impl Sync for OutPtr {}
+            let chunk = n.div_ceil(t);
+            let used = n.div_ceil(chunk);
+            let out_ptr = OutPtr(out.as_mut_ptr());
+            let pool = self.pool.get_or_init(|| ThreadPool::new(t));
+            pool.run(used, &|wid| {
+                let p = out_ptr;
+                let row0 = wid * chunk;
+                let len = (n - row0).min(chunk);
+                // SAFETY: потоки пишут в непересекающиеся диапазоны `out`.
+                let o_chunk = unsafe { std::slice::from_raw_parts_mut(p.0.add(row0 * stride), len * stride) };
+                for i in 0..len {
+                    let row = &x[(row0 + i) * d..(row0 + i + 1) * d];
+                    let c = self.predict_contribs(row);
+                    o_chunk[i * stride..(i + 1) * stride].copy_from_slice(&c);
+                }
+            });
+        } else {
+            for i in 0..n {
+                let c = self.predict_contribs(&x[i * d..(i + 1) * d]);
+                out[i * stride..(i + 1) * stride].copy_from_slice(&c);
+            }
         }
         out
     }
@@ -1711,7 +1935,16 @@ fn train_inner(
                 } else {
                     rows.extend(0..n as u32);
                 }
-                let ctx = TreeCtx { pool: &pool, hscratch: &hscratch, c: &cols, gh: &gh, p: params, features: &features };
+                let ctx = TreeCtx {
+                    pool: &pool,
+                    hscratch: &hscratch,
+                    c: &cols,
+                    gh: &gh,
+                    p: params,
+                    features: &features,
+                    monotone: options.monotone_constraints,
+                    tree_seed: params.seed ^ ((trees.len() as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                };
                 let tree = grow_tree(&ctx, &mut rows, &mut spare, &mut gain_by_feature, &mut class_pred);
                 if params.subsample < 1.0 {
                     for i in (0..n).filter(|&i| !in_sample[i]) {
@@ -1855,7 +2088,16 @@ fn train_inner(
             } else {
                 rows.extend(0..n as u32);
             }
-            let ctx = TreeCtx { pool: &pool, hscratch: &hscratch, c: &cols, gh: &gh, p: params, features: &features };
+            let ctx = TreeCtx {
+                pool: &pool,
+                hscratch: &hscratch,
+                c: &cols,
+                gh: &gh,
+                p: params,
+                features: &features,
+                monotone: options.monotone_constraints,
+                tree_seed: params.seed ^ ((iter_idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+            };
             let tree = grow_tree(&ctx, &mut rows, &mut spare, &mut gain_by_feature, &mut pred);
             // строки вне подвыборки — обычным проходом по дереву (для больших данных — параллельно)
             if use_goss || use_mvs || params.subsample < 1.0 {
@@ -2431,6 +2673,8 @@ struct TreeCtx<'a> {
     gh: &'a [(f32, f32)],
     p: &'a Params,
     features: &'a [bool],
+    monotone: &'a [i8],
+    tree_seed: u64,
 }
 
 fn grow_tree(
@@ -2506,6 +2750,49 @@ fn child_sums(
     }
 }
 
+#[inline]
+fn node_col_keep(node_seed: u64, f: usize, colsample_bynode: f32) -> bool {
+    if colsample_bynode >= 1.0 {
+        return true;
+    }
+    let mut z = node_seed ^ (f as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    ((z >> 40) as f32) < colsample_bynode.clamp(0.01, 1.0) * 16_777_216.0
+}
+
+#[inline]
+fn mono_ok(mono: i8, gl: f64, hl: f64, gr: f64, hr: f64, alpha: f64, lambda: f64) -> bool {
+    if mono == 0 {
+        return true;
+    }
+    let wl = -soft_thresh(gl, alpha) / (hl + lambda);
+    let wr = -soft_thresh(gr, alpha) / (hr + lambda);
+    if mono > 0 { wl <= wr } else { wl >= wr }
+}
+
+#[inline]
+fn leaf_smoothed_clamped(gs: f64, hs: f64, parent_w: f64, bounds: (f64, f64), p: &Params) -> (f64, f32) {
+    let ps = p.path_smoothing.max(0.0) as f64;
+    let raw = ((-soft_thresh(gs, p.alpha as f64) + ps * parent_w) / (hs + p.lambda as f64 + ps))
+        .clamp(bounds.0, bounds.1);
+    (raw, raw as f32 * p.learning_rate)
+}
+
+#[inline]
+fn split_bounds(mono: i8, wl: f64, wr: f64, bounds: (f64, f64)) -> ((f64, f64), (f64, f64)) {
+    if mono > 0 {
+        let mid = (wl + wr) * 0.5;
+        ((bounds.0, bounds.1.min(mid)), (bounds.0.max(mid), bounds.1))
+    } else if mono < 0 {
+        let mid = (wl + wr) * 0.5;
+        ((bounds.0.max(mid), bounds.1), (bounds.0, bounds.1.min(mid)))
+    } else {
+        (bounds, bounds)
+    }
+}
+
 /// Одно дерево по уровням: у каждого узла — свой отрезок общего списка строк и гистограмма
 /// (g, h) по корзинам. Гистограмму строим только меньшему ребёнку, у большего она — родитель
 /// минус меньший. Значение листа сразу прибавляется к `pred` его строк.
@@ -2519,8 +2806,8 @@ fn grow(
 ) -> Tree {
     let (pool, hscratch, c, gh, p) = (ctx.pool, ctx.hscratch, ctx.c, ctx.gh, ctx.p);
     let (bins, n, len) = (c.bins, gh.len(), rows.len());
-    let leaf = |gs: f64, hs: f64| (-soft_thresh(gs, p.alpha as f64) / (hs + p.lambda as f64)) as f32 * p.learning_rate;
     let mut nodes = vec![Node::leaf(0.0)];
+    let mut node_meta = vec![(0.0f64, (f64::NEG_INFINITY, f64::INFINITY))];
     let mut cat_masks = Vec::new();
     spare.resize(len, 0);
     let root = histograms(pool, hscratch, c, gh, &[&rows[..]]).pop().expect("one job");
@@ -2533,8 +2820,9 @@ fn grow(
         let node_splits = best_splits_frontier(ctx, &frontier);
         let mut split = Vec::new();
         for ((node, a, b, hist), (gt, ht, cand)) in frontier.into_iter().zip(node_splits) {
+            let (pw, bnd) = node_meta[node];
             let Some((f, bin, cat_mask, default_left, gain)) = cand else {
-                let v = leaf(gt, ht);
+                let (_, v) = leaf_smoothed_clamped(gt, ht, pw, bnd, p);
                 nodes[node] = Node::leaf(v);
                 add(pred, &rows[a..b], v);
                 hscratch.put(hist);
@@ -2548,9 +2836,14 @@ fn grow(
             // суммы детей — из гистограммы родителя по признаку разбиения
             let (gl, hl) = child_sums(ctx, &hist, (f, bin, cat_mask, default_left), gt, ht);
             let (li, ri) = (nodes.len(), nodes.len() + 1);
-            let (vl, vr) = (leaf(gl, hl), leaf(gt - gl, ht - hl));
+            let (wl_raw, vl) = leaf_smoothed_clamped(gl, hl, pw, bnd, p);
+            let (wr_raw, vr) = leaf_smoothed_clamped(gt - gl, ht - hl, pw, bnd, p);
+            let mono = ctx.monotone.get(f).copied().unwrap_or(0);
+            let (bl, br) = split_bounds(mono, wl_raw, wr_raw, bnd);
             nodes.push(Node::leaf(vl));
             nodes.push(Node::leaf(vr));
+            node_meta.push((wl_raw, bl));
+            node_meta.push((wr_raw, br));
             let cat_idx = if cat_mask != 0 {
                 let ci = cat_masks.len();
                 cat_masks.push(cat_mask);
@@ -2585,7 +2878,8 @@ fn grow(
     // глубина 0: один лист без разбиений
     for (node, a, b, hist) in frontier {
         let (gt, ht) = totals(bins, &hist);
-        let v = leaf(gt, ht);
+        let (pw, bnd) = node_meta[node];
+        let (_, v) = leaf_smoothed_clamped(gt, ht, pw, bnd, p);
         nodes[node] = Node::leaf(v);
         add(pred, &rows[a..b], v);
         hscratch.put(hist);
@@ -2636,18 +2930,18 @@ fn grow_leafwise(
 ) -> Tree {
     let (pool, hscratch, c, gh, p) = (ctx.pool, ctx.hscratch, ctx.c, ctx.gh, ctx.p);
     let (bins, n, len) = (c.bins, gh.len(), rows.len());
-    let leaf = |gs: f64, hs: f64| (-soft_thresh(gs, p.alpha as f64) / (hs + p.lambda as f64)) as f32 * p.learning_rate;
     let add = |pred: &mut [f32], rows: &[u32], v: f32| rows.iter().for_each(|&i| pred[i as usize] += v);
     let mut nodes = vec![Node::leaf(0.0)];
+    let mut node_meta = vec![(0.0f64, (f64::NEG_INFINITY, f64::INFINITY))];
     let mut cat_masks = Vec::new();
     spare.resize(len, 0);
     let root = histograms(pool, hscratch, c, gh, &[&rows[..]]).pop().expect("one job");
     let (gt0, ht0) = totals(bins, &root);
     let mut heap = std::collections::BinaryHeap::new();
-    if let Some((f, bin, cat_mask, default_left, gain)) = best_split(ctx, &root, gt0, ht0) {
+    if let Some((f, bin, cat_mask, default_left, gain)) = best_split(ctx, &root, gt0, ht0, 0) {
         heap.push(LeafCand { gain, node: 0, a: 0, b: len, depth: 0, hist: root, f, bin, cat_mask, default_left, gt: gt0, ht: ht0 });
     } else {
-        let v = leaf(gt0, ht0);
+        let (_, v) = leaf_smoothed_clamped(gt0, ht0, 0.0, node_meta[0].1, p);
         nodes[0] = Node::leaf(v);
         add(pred, rows, v);
         hscratch.put(root);
@@ -2663,6 +2957,14 @@ fn grow_leafwise(
         let (li, ri) = (nodes.len(), nodes.len() + 1);
         nodes.push(Node::leaf(0.0));
         nodes.push(Node::leaf(0.0));
+        let (pw, bnd) = node_meta[cand.node];
+        let (gl, hl) = child_sums(ctx, &cand.hist, (cand.f, cand.bin, cand.cat_mask, cand.default_left), cand.gt, cand.ht);
+        let (wl_raw, vl) = leaf_smoothed_clamped(gl, hl, pw, bnd, p);
+        let (wr_raw, vr) = leaf_smoothed_clamped(cand.gt - gl, cand.ht - hl, pw, bnd, p);
+        let mono = ctx.monotone.get(cand.f).copied().unwrap_or(0);
+        let (bl, br) = split_bounds(mono, wl_raw, wr_raw, bnd);
+        node_meta.push((wl_raw, bl));
+        node_meta.push((wr_raw, br));
         let cat_idx = if cand.cat_mask != 0 {
             let ci = cat_masks.len();
             cat_masks.push(cand.cat_mask);
@@ -2677,8 +2979,6 @@ fn grow_leafwise(
         let child_depth = cand.depth + 1;
         let can_split_children = (p.depth == 0 || child_depth < p.depth) && leaves_count < p.max_leaves;
         if !can_split_children {
-            let (gl, hl) = child_sums(ctx, &cand.hist, (cand.f, cand.bin, cand.cat_mask, cand.default_left), cand.gt, cand.ht);
-            let (vl, vr) = (leaf(gl, hl), leaf(cand.gt - gl, cand.ht - hl));
             nodes[li] = Node::leaf(vl);
             nodes[ri] = Node::leaf(vr);
             add(pred, &rows[cand.a..m], vl);
@@ -2697,10 +2997,11 @@ fn grow_leafwise(
         let (hl_, hr_) = if left_smaller { (small_hist, cand.hist) } else { (cand.hist, small_hist) };
         for (cnode, ca, cb, chist) in [(li, cand.a, m, hl_), (ri, m, cand.b, hr_)] {
             let (gt, ht) = totals(bins, &chist);
-            if let Some((f, bin, cat_mask, default_left, gain)) = best_split(ctx, &chist, gt, ht) {
+            if let Some((f, bin, cat_mask, default_left, gain)) = best_split(ctx, &chist, gt, ht, cnode) {
                 heap.push(LeafCand { gain, node: cnode, a: ca, b: cb, depth: child_depth, hist: chist, f, bin, cat_mask, default_left, gt, ht });
             } else {
-                let v = leaf(gt, ht);
+                let (cpw, cbnd) = node_meta[cnode];
+                let (_, v) = leaf_smoothed_clamped(gt, ht, cpw, cbnd, p);
                 nodes[cnode] = Node::leaf(v);
                 add(pred, &rows[ca..cb], v);
                 hscratch.put(chist);
@@ -2708,7 +3009,8 @@ fn grow_leafwise(
         }
     }
     for cand in heap {
-        let v = leaf(cand.gt, cand.ht);
+        let (cpw, cbnd) = node_meta[cand.node];
+        let (_, v) = leaf_smoothed_clamped(cand.gt, cand.ht, cpw, cbnd, p);
         nodes[cand.node] = Node::leaf(v);
         add(pred, &rows[cand.a..cand.b], v);
         hscratch.put(cand.hist);
@@ -2871,7 +3173,7 @@ fn best_splits_frontier(ctx: &TreeCtx<'_>, frontier: &[(usize, usize, usize, His
     let (lambda, alpha) = (p.lambda as f64, p.alpha as f64);
     if frontier.len() == 1 {
         let (gt, ht) = totals(c.bins, &frontier[0].3);
-        return vec![(gt, ht, best_split(ctx, &frontier[0].3, gt, ht))];
+        return vec![(gt, ht, best_split(ctx, &frontier[0].3, gt, ht, frontier[0].0))];
     }
     let meta: Vec<(f64, f64, f64)> = frontier
         .iter()
@@ -2894,7 +3196,8 @@ fn best_splits_frontier(ctx: &TreeCtx<'_>, frontier: &[(usize, usize, usize, His
                         break;
                     }
                     let (gt, ht, parent) = meta[k];
-                    *slots[k].lock().unwrap() = best_split_range(ctx, &frontier[k].3, gt, ht, parent, 0..c.orig_d);
+                    let nseed = ctx.tree_seed ^ ((frontier[k].0 as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                    *slots[k].lock().unwrap() = best_split_range(ctx, &frontier[k].3, gt, ht, parent, nseed, 0..c.orig_d);
                 }
             });
             return meta
@@ -2906,7 +3209,10 @@ fn best_splits_frontier(ctx: &TreeCtx<'_>, frontier: &[(usize, usize, usize, His
     }
     meta.into_iter()
         .enumerate()
-        .map(|(k, (gt, ht, parent))| (gt, ht, best_split_range(ctx, &frontier[k].3, gt, ht, parent, 0..c.orig_d)))
+        .map(|(k, (gt, ht, parent))| {
+            let nseed = ctx.tree_seed ^ ((frontier[k].0 as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            (gt, ht, best_split_range(ctx, &frontier[k].3, gt, ht, parent, nseed, 0..c.orig_d))
+        })
         .collect()
 }
 
@@ -2916,11 +3222,13 @@ fn best_split(
     hist: &[(f32, f32)],
     gt: f64,
     ht: f64,
+    node_id: usize,
 ) -> Option<(usize, usize, u128, bool, f64)> {
     let (c, p) = (ctx.c, ctx.p);
     let (lambda, alpha) = (p.lambda as f64, p.alpha as f64);
     let gt_s = soft_thresh(gt, alpha);
     let parent = gt_s * gt_s / (ht + lambda);
+    let nseed = ctx.tree_seed ^ ((node_id as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
     if c.orig_d >= 32 && c.bins.total >= 2048 {
         let tn = threads().min(c.orig_d / 8).max(1);
         if tn > 1 {
@@ -2931,7 +3239,7 @@ fn best_split(
                 let f0 = wid * chunk;
                 let f1 = (f0 + chunk).min(c.orig_d);
                 if f0 < f1 {
-                    *slots[wid].lock().unwrap() = best_split_range(ctx, hist, gt, ht, parent, f0..f1);
+                    *slots[wid].lock().unwrap() = best_split_range(ctx, hist, gt, ht, parent, nseed, f0..f1);
                 }
             });
             let mut best: Option<(usize, usize, u128, bool, f64)> = None;
@@ -2945,7 +3253,7 @@ fn best_split(
             return best;
         }
     }
-    best_split_range(ctx, hist, gt, ht, parent, 0..c.orig_d)
+    best_split_range(ctx, hist, gt, ht, parent, nseed, 0..c.orig_d)
 }
 
 fn best_split_range(
@@ -2954,6 +3262,7 @@ fn best_split_range(
     gt: f64,
     ht: f64,
     parent: f64,
+    node_seed: u64,
     range: std::ops::Range<usize>,
 ) -> Option<(usize, usize, u128, bool, f64)> {
     let (c, p, features) = (ctx.c, ctx.p, ctx.features);
@@ -2965,9 +3274,10 @@ fn best_split_range(
     for f in range {
         let nb = c.orig_n_bins[f];
         // nb - 1 — корзина NaN, поэтому для сплита нужно минимум 2 обычных корзины (nb >= 3)
-        if nb < 3 || !features[f] {
+        if nb < 3 || !features[f] || !node_col_keep(node_seed, f, p.colsample_bynode) {
             continue;
         }
+        let mono = ctx.monotone.get(f).copied().unwrap_or(0);
         if let Some((col_idx, Some(item_idx))) = c.efb.map(|e| e.feat_to_col[f]) {
             let EfbCol::Bundle(ref items) = c.efb.unwrap().cols[col_idx] else { continue };
             let it = &items[item_idx];
@@ -2991,7 +3301,7 @@ fn best_split_range(
                 gl += bg;
                 hl += bh;
                 let (gr, hr) = (gt - gl, ht - hl);
-                if hl < min_h || hr < min_h {
+                if hl < min_h || hr < min_h || !mono_ok(mono, gl, hl, gr, hr, alpha, lambda) {
                     continue;
                 }
                 let (gls, grs) = (soft_thresh(gl, alpha), soft_thresh(gr, alpha));
@@ -3027,7 +3337,7 @@ fn best_split_range(
                 for &def_left in dirs {
                     let (gl, hl) = if def_left { (gl_base + nan_g, hl_base + nan_h) } else { (gl_base, hl_base) };
                     let (gr, hr) = (gt - gl, ht - hl);
-                    if hl < min_h || hr < min_h {
+                    if hl < min_h || hr < min_h || !mono_ok(mono, gl, hl, gr, hr, alpha, lambda) {
                         continue;
                     }
                     let (gls, grs) = (soft_thresh(gl, alpha), soft_thresh(gr, alpha));
@@ -3045,7 +3355,7 @@ fn best_split_range(
                 for &def_left in dirs {
                     let (gl, hl) = if def_left { (gl_base + nan_g, hl_base + nan_h) } else { (gl_base, hl_base) };
                     let (gr, hr) = (gt - gl, ht - hl);
-                    if hl < min_h || hr < min_h {
+                    if hl < min_h || hr < min_h || !mono_ok(mono, gl, hl, gr, hr, alpha, lambda) {
                         continue;
                     }
                     let (gls, grs) = (soft_thresh(gl, alpha), soft_thresh(gr, alpha));
