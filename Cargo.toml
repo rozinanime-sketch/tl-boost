@@ -1,0 +1,11 @@
+[package]
+name = "tl-boost"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency histogram-based Gradient Boosted Decision Trees (Logistic, Regression, LambdaRank, GOSS, NaN support) in pure Rust."
+repository = "https://github.com/rozinanime-sketch/tl-boost"
+keywords = ["gbdt", "gradient-boosting", "lambdarank", "machine-learning", "ranking"]
+categories = ["algorithms", "science"]
+
+[dependencies]
