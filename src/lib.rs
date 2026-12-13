@@ -1103,7 +1103,8 @@ fn train_inner(
                     rows.extend(0..n as u32);
                 }
                 let (inv_g, inv_h) = quantize_grads(&g, &h, &mut gh);
-                let tree = grow_tree(&pool, &hscratch, &cols, &gh, inv_g, inv_h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut class_pred);
+                let ctx = TreeCtx { pool: &pool, hscratch: &hscratch, c: &cols, gh: &gh, inv_g, inv_h, p: params, features: &features };
+                let tree = grow_tree(&ctx, &mut rows, &mut spare, &mut gain_by_feature, &mut class_pred);
                 if params.subsample < 1.0 {
                     for i in (0..n).filter(|&i| !in_sample[i]) {
                         class_pred[i] += tree.predict(data.row(i));
@@ -1243,7 +1244,8 @@ fn train_inner(
                 rows.extend(0..n as u32);
             }
             let (inv_g, inv_h) = quantize_grads(&g, &h, &mut gh);
-            let tree = grow_tree(&pool, &hscratch, &cols, &gh, inv_g, inv_h, params, &mut rows, &mut spare, &features, &mut gain_by_feature, &mut pred);
+            let ctx = TreeCtx { pool: &pool, hscratch: &hscratch, c: &cols, gh: &gh, inv_g, inv_h, p: params, features: &features };
+            let tree = grow_tree(&ctx, &mut rows, &mut spare, &mut gain_by_feature, &mut pred);
             // строки вне подвыборки — обычным проходом по дереву (для больших данных — параллельно)
             if use_goss || use_mvs || params.subsample < 1.0 {
                 if n >= 8192 {
@@ -1589,7 +1591,7 @@ impl EfbPlan {
         if d < 32 || n < 32 {
             return None;
         }
-        let mut sparse: Vec<(usize, usize, usize)> = Vec::new(); // (f, nz_count, zero_bin)
+        let mut sparse: Vec<(usize, Vec<u32>, usize)> = Vec::new(); // (f, nz_rows, zero_bin)
         let mut is_sparse = vec![false; d];
         for f in 0..d {
             if cat_counts[f] > 0 || edges[f].is_empty() {
@@ -1599,47 +1601,49 @@ impl EfbPlan {
             let nan_bin = nb - 1;
             let zero_bin = bin_of(&edges[f], 0.0) as usize;
             let col = &x_col[f * n..(f + 1) * n];
-            let mut nz = 0usize;
+            let mut nz_rows = Vec::new();
             let mut has_nan = false;
-            for &b in col {
+            for (r, &b) in col.iter().enumerate() {
                 let bu = b as usize;
                 if bu == nan_bin {
                     has_nan = true;
                     break;
                 }
                 if bu != zero_bin {
-                    nz += 1;
+                    nz_rows.push(r as u32);
+                    if nz_rows.len() * 4 > n {
+                        break;
+                    }
                 }
             }
-            if !has_nan && nz > 0 && nz * 4 <= n {
-                sparse.push((f, nz, zero_bin));
+            if !has_nan && !nz_rows.is_empty() && nz_rows.len() * 4 <= n {
+                sparse.push((f, nz_rows, zero_bin));
                 is_sparse[f] = true;
             }
         }
         if sparse.len() < 2 {
             return None;
         }
-        sparse.sort_by_key(|a| std::cmp::Reverse(a.1));
+        sparse.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
 
-        let mut bundles: Vec<(Vec<EfbItem>, usize)> = Vec::new(); // (items, used_bins_including_zero)
-        for (f, _, zero_bin) in sparse {
+        // (items, used_bins_including_zero, occupied_rows) — проверка конфликта за O(nnz_f), без O(d^2 * n)
+        let mut bundles: Vec<(Vec<EfbItem>, usize, Vec<bool>)> = Vec::new();
+        for (f, nz_rows, zero_bin) in sparse {
             let nb = n_bins[f];
             let need = nb - 2; // ненулевые обычные корзины (без zero_bin и nan_bin)
             if need == 0 || need > 253 {
                 is_sparse[f] = false;
                 continue;
             }
-            let col_f = &x_col[f * n..(f + 1) * n];
             let mut placed = false;
-            for (items, used) in &mut bundles {
+            for (items, used, occ) in &mut bundles {
                 if *used + need > 254 {
                     continue;
                 }
-                let conflict = items.iter().any(|it| {
-                    let col_o = &x_col[it.orig_f * n..(it.orig_f + 1) * n];
-                    col_f.iter().zip(col_o.iter()).any(|(&a, &b)| a as usize != zero_bin && b as usize != it.zero_bin)
-                });
-                if !conflict {
+                if !nz_rows.iter().any(|&r| occ[r as usize]) {
+                    for &r in &nz_rows {
+                        occ[r as usize] = true;
+                    }
                     items.push(EfbItem { orig_f: f, b_off: *used, nb_orig: nb, zero_bin });
                     *used += need;
                     placed = true;
@@ -1647,7 +1651,11 @@ impl EfbPlan {
                 }
             }
             if !placed {
-                bundles.push((vec![EfbItem { orig_f: f, b_off: 1, nb_orig: nb, zero_bin }], 1 + need));
+                let mut occ = vec![false; n];
+                for &r in &nz_rows {
+                    occ[r as usize] = true;
+                }
+                bundles.push((vec![EfbItem { orig_f: f, b_off: 1, nb_orig: nb, zero_bin }], 1 + need, occ));
             }
         }
 
@@ -1663,7 +1671,7 @@ impl EfbPlan {
             }
         }
         let mut bundled_any = false;
-        for (items, used) in bundles {
+        for (items, used, _) in bundles {
             if items.len() == 1 {
                 let f = items[0].orig_f;
                 let c_idx = cols.len();
@@ -1821,43 +1829,42 @@ fn partition_node(
     m
 }
 
-#[allow(clippy::too_many_arguments)]
-fn grow_tree(
-    pool: &ThreadPool,
-    hscratch: &HistScratch,
-    c: &Columns,
-    gh: &[(i32, i32)],
+struct TreeCtx<'a> {
+    pool: &'a ThreadPool,
+    hscratch: &'a HistScratch,
+    c: &'a Columns<'a>,
+    gh: &'a [(i32, i32)],
     inv_g: f64,
     inv_h: f64,
-    p: &Params,
+    p: &'a Params,
+    features: &'a [bool],
+}
+
+fn grow_tree(
+    ctx: &TreeCtx<'_>,
     rows: &mut [u32],
     spare: &mut Vec<u32>,
-    features: &[bool],
     gain_by_feature: &mut [f64],
     pred: &mut [f32],
 ) -> Tree {
-    if p.symmetric {
-        grow_symmetric(pool, hscratch, c, gh, inv_g, inv_h, p, rows, spare, features, gain_by_feature, pred)
-    } else if p.max_leaves >= 2 {
-        grow_leafwise(pool, hscratch, c, gh, inv_g, inv_h, p, rows, spare, features, gain_by_feature, pred)
+    if ctx.p.symmetric {
+        grow_symmetric(ctx, rows, spare, gain_by_feature, pred)
+    } else if ctx.p.max_leaves >= 2 {
+        grow_leafwise(ctx, rows, spare, gain_by_feature, pred)
     } else {
-        grow(pool, hscratch, c, gh, inv_g, inv_h, p, rows, spare, features, gain_by_feature, pred)
+        grow(ctx, rows, spare, gain_by_feature, pred)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn child_sums(
-    c: &Columns,
+    ctx: &TreeCtx<'_>,
     hist: &[(i32, i32)],
-    f: usize,
-    bin: usize,
-    cat_mask: u128,
-    default_left: bool,
+    split: (usize, usize, u128, bool),
     gt: f64,
     ht: f64,
-    inv_g: f64,
-    inv_h: f64,
 ) -> (f64, f64) {
+    let (c, inv_g, inv_h) = (ctx.c, ctx.inv_g, ctx.inv_h);
+    let (f, bin, cat_mask, default_left) = split;
     let bins = c.bins;
     let nan_bin = c.orig_n_bins[f] - 1;
     if let Some((col_idx, Some(item_idx))) = c.efb.map(|e| e.feat_to_col[f]) {
@@ -1909,22 +1916,15 @@ fn child_sums(
 /// Одно дерево по уровням: у каждого узла — свой отрезок общего списка строк и гистограмма
 /// (g, h) по корзинам. Гистограмму строим только меньшему ребёнку, у большего она — родитель
 /// минус меньший. Значение листа сразу прибавляется к `pred` его строк.
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::type_complexity)]
 fn grow(
-    pool: &ThreadPool,
-    hscratch: &HistScratch,
-    c: &Columns,
-    gh: &[(i32, i32)],
-    inv_g: f64,
-    inv_h: f64,
-    p: &Params,
+    ctx: &TreeCtx<'_>,
     rows: &mut [u32],
     spare: &mut Vec<u32>,
-    features: &[bool],
     gain_by_feature: &mut [f64],
     pred: &mut [f32],
 ) -> Tree {
+    let (pool, hscratch, c, gh, inv_g, inv_h, p) = (ctx.pool, ctx.hscratch, ctx.c, ctx.gh, ctx.inv_g, ctx.inv_h, ctx.p);
     let (bins, n, len) = (c.bins, gh.len(), rows.len());
     let leaf = |gs: f64, hs: f64| (-soft_thresh(gs, p.alpha as f64) / (hs + p.lambda as f64)) as f32 * p.learning_rate;
     let mut nodes = vec![Node::Leaf(0.0)];
@@ -1939,7 +1939,7 @@ fn grow(
         let mut split = Vec::new();
         for (node, a, b, hist) in frontier {
             let (gt, ht) = totals(bins, &hist, inv_g, inv_h);
-            let Some((f, bin, cat_mask, default_left, gain)) = best_split(c, &hist, gt, ht, inv_g, inv_h, p, features) else {
+            let Some((f, bin, cat_mask, default_left, gain)) = best_split(ctx, &hist, gt, ht) else {
                 let v = leaf(gt, ht);
                 nodes[node] = Node::Leaf(v);
                 add(pred, &rows[a..b], v);
@@ -1952,7 +1952,7 @@ fn grow(
             let nan_bin = c.orig_n_bins[f] - 1;
             let m = a + partition_node(pool, &mut rows[a..b], spare, col, nan_bin, bin, cat_mask, default_left);
             // суммы детей — из гистограммы родителя по признаку разбиения
-            let (gl, hl) = child_sums(c, &hist, f, bin, cat_mask, default_left, gt, ht, inv_g, inv_h);
+            let (gl, hl) = child_sums(ctx, &hist, (f, bin, cat_mask, default_left), gt, ht);
             let (li, ri) = (nodes.len(), nodes.len() + 1);
             let (vl, vr) = (leaf(gl, hl), leaf(gt - gl, ht - hl));
             nodes.push(Node::Leaf(vl));
@@ -2026,21 +2026,14 @@ impl Ord for LeafCand {
 
 /// Leaf-wise рост дерева (как в LightGBM): на каждом шаге делится лист с наибольшим `gain`
 /// до достижения `p.max_leaves` листьев (при `p.depth > 0` глубина также ограничена `p.depth`).
-#[allow(clippy::too_many_arguments)]
 fn grow_leafwise(
-    pool: &ThreadPool,
-    hscratch: &HistScratch,
-    c: &Columns,
-    gh: &[(i32, i32)],
-    inv_g: f64,
-    inv_h: f64,
-    p: &Params,
+    ctx: &TreeCtx<'_>,
     rows: &mut [u32],
     spare: &mut Vec<u32>,
-    features: &[bool],
     gain_by_feature: &mut [f64],
     pred: &mut [f32],
 ) -> Tree {
+    let (pool, hscratch, c, gh, inv_g, inv_h, p) = (ctx.pool, ctx.hscratch, ctx.c, ctx.gh, ctx.inv_g, ctx.inv_h, ctx.p);
     let (bins, n, len) = (c.bins, gh.len(), rows.len());
     let leaf = |gs: f64, hs: f64| (-soft_thresh(gs, p.alpha as f64) / (hs + p.lambda as f64)) as f32 * p.learning_rate;
     let add = |pred: &mut [f32], rows: &[u32], v: f32| rows.iter().for_each(|&i| pred[i as usize] += v);
@@ -2049,7 +2042,7 @@ fn grow_leafwise(
     let root = histograms(pool, hscratch, c, gh, &[&rows[..]]).pop().expect("one job");
     let (gt0, ht0) = totals(bins, &root, inv_g, inv_h);
     let mut heap = std::collections::BinaryHeap::new();
-    if let Some((f, bin, cat_mask, default_left, gain)) = best_split(c, &root, gt0, ht0, inv_g, inv_h, p, features) {
+    if let Some((f, bin, cat_mask, default_left, gain)) = best_split(ctx, &root, gt0, ht0) {
         heap.push(LeafCand { gain, node: 0, a: 0, b: len, depth: 0, hist: root, f, bin, cat_mask, default_left, gt: gt0, ht: ht0 });
     } else {
         let v = leaf(gt0, ht0);
@@ -2075,7 +2068,7 @@ fn grow_leafwise(
         let child_depth = cand.depth + 1;
         let can_split_children = (p.depth == 0 || child_depth < p.depth) && leaves_count < p.max_leaves;
         if !can_split_children {
-            let (gl, hl) = child_sums(c, &cand.hist, cand.f, cand.bin, cand.cat_mask, cand.default_left, cand.gt, cand.ht, inv_g, inv_h);
+            let (gl, hl) = child_sums(ctx, &cand.hist, (cand.f, cand.bin, cand.cat_mask, cand.default_left), cand.gt, cand.ht);
             let (vl, vr) = (leaf(gl, hl), leaf(cand.gt - gl, cand.ht - hl));
             nodes[li] = Node::Leaf(vl);
             nodes[ri] = Node::Leaf(vr);
@@ -2095,7 +2088,7 @@ fn grow_leafwise(
         let (hl_, hr_) = if left_smaller { (small_hist, cand.hist) } else { (cand.hist, small_hist) };
         for (cnode, ca, cb, chist) in [(li, cand.a, m, hl_), (ri, m, cand.b, hr_)] {
             let (gt, ht) = totals(bins, &chist, inv_g, inv_h);
-            if let Some((f, bin, cat_mask, default_left, gain)) = best_split(c, &chist, gt, ht, inv_g, inv_h, p, features) {
+            if let Some((f, bin, cat_mask, default_left, gain)) = best_split(ctx, &chist, gt, ht) {
                 heap.push(LeafCand { gain, node: cnode, a: ca, b: cb, depth: child_depth, hist: chist, f, bin, cat_mask, default_left, gt, ht });
             } else {
                 let v = leaf(gt, ht);
@@ -2115,21 +2108,14 @@ fn grow_leafwise(
 }
 
 /// Симметричное (Oblivious) дерево: все узлы уровня делятся по одной паре (признак, порог).
-#[allow(clippy::too_many_arguments)]
 fn grow_symmetric(
-    pool: &ThreadPool,
-    hscratch: &HistScratch,
-    c: &Columns,
-    gh: &[(i32, i32)],
-    inv_g: f64,
-    inv_h: f64,
-    p: &Params,
+    ctx: &TreeCtx<'_>,
     rows: &mut [u32],
     spare: &mut Vec<u32>,
-    features: &[bool],
     gain_by_feature: &mut [f64],
     pred: &mut [f32],
 ) -> Tree {
+    let (pool, hscratch, c, gh, inv_g, inv_h, p) = (ctx.pool, ctx.hscratch, ctx.c, ctx.gh, ctx.inv_g, ctx.inv_h, ctx.p);
     let (bins, n, len) = (c.bins, gh.len(), rows.len());
     let leaf = |gs: f64, hs: f64| (-soft_thresh(gs, p.alpha as f64) / (hs + p.lambda as f64)) as f32 * p.learning_rate;
     spare.resize(len, 0);
@@ -2138,7 +2124,7 @@ fn grow_symmetric(
     let mut levels: Vec<SymSplit> = Vec::with_capacity(p.depth);
 
     for _ in 0..p.depth {
-        let Some((f, bin, default_left, gain)) = best_symmetric_split(c, &frontier, inv_g, inv_h, p, features) else {
+        let Some((f, bin, default_left, gain)) = best_symmetric_split(ctx, &frontier) else {
             break;
         };
         gain_by_feature[f] += gain;
@@ -2179,13 +2165,10 @@ fn grow_symmetric(
 }
 
 fn best_symmetric_split(
-    c: &Columns,
+    ctx: &TreeCtx<'_>,
     frontier: &[(usize, usize, Hist)],
-    inv_g: f64,
-    inv_h: f64,
-    p: &Params,
-    features: &[bool],
 ) -> Option<(usize, usize, bool, f64)> {
+    let (c, inv_g, inv_h, p, features) = (ctx.c, ctx.inv_g, ctx.inv_h, ctx.p, ctx.features);
     let bins = c.bins;
     let (lambda, alpha, gamma) = (p.lambda as f64, p.alpha as f64, p.min_split_gain as f64);
     let min_h = p.min_child_hessian as f64;
@@ -2273,17 +2256,13 @@ fn soft_thresh(g: f64, alpha: f64) -> f64 {
 }
 
 /// Лучшее разбиение узла по его гистограмме: (признак, корзина, cat_mask, default_left, выигрыш).
-#[allow(clippy::too_many_arguments)]
 fn best_split(
-    c: &Columns,
+    ctx: &TreeCtx<'_>,
     hist: &[(i32, i32)],
     gt: f64,
     ht: f64,
-    inv_g: f64,
-    inv_h: f64,
-    p: &Params,
-    features: &[bool],
 ) -> Option<(usize, usize, u128, bool, f64)> {
+    let (c, inv_g, inv_h, p, features) = (ctx.c, ctx.inv_g, ctx.inv_h, ctx.p, ctx.features);
     let bins = c.bins;
     let (lambda, alpha, gamma) = (p.lambda as f64, p.alpha as f64, p.min_split_gain as f64);
     let min_h = p.min_child_hessian as f64;
