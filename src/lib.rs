@@ -1819,7 +1819,7 @@ impl Bins {
     }
 }
 
-type Hist = Vec<(f64, f64)>;
+type Hist = Vec<(f32, f32)>;
 
 /// Скретч-арена гистограмм для всех потоков и переиспользования буферов `Hist` (создаётся один раз на `train`).
 struct HistScratch {
@@ -1849,12 +1849,12 @@ impl HistScratch {
     }
 }
 
-/// Гистограмма (Σg, Σh) в `f64` по строкам.
-fn histogram_into(x_bin: &[u8], d: usize, bins: &Bins, gh: &[(f32, f32)], rows: &[u32], hist: &mut [(f64, f64)]) {
+/// Гистограмма (Σg, Σh) в `f32` по строкам (8 байт на корзину).
+fn histogram_into(x_bin: &[u8], d: usize, bins: &Bins, gh: &[(f32, f32)], rows: &[u32], hist: &mut [(f32, f32)]) {
     let offsets = &bins.offset;
     for &i in rows {
         let i = i as usize;
-        let (gi, hi) = (gh[i].0 as f64, gh[i].1 as f64);
+        let (gi, hi) = gh[i];
         let row_bins = &x_bin[i * d..(i + 1) * d];
         for (&off, &b) in offsets.iter().zip(row_bins.iter()) {
             let c = &mut hist[off + b as usize];
@@ -1865,53 +1865,53 @@ fn histogram_into(x_bin: &[u8], d: usize, bins: &Bins, gh: &[(f32, f32)], rows: 
 }
 
 /// Построение гистограммы по одному столбцу `x_col` (в L1 + 2 аккумулятора против store-to-load конфликтов).
-fn histogram_col_into(col: &[u8], gh: &[(f32, f32)], rows: &[u32], out: &mut [(f64, f64)]) {
+fn histogram_col_into(col: &[u8], gh: &[(f32, f32)], rows: &[u32], out: &mut [(f32, f32)]) {
     let nb = out.len();
     if nb <= 64 {
-        let mut h0 = [(0.0f64, 0.0f64); 64];
-        let mut h1 = [(0.0f64, 0.0f64); 64];
+        let mut h0 = [(0.0f32, 0.0f32); 64];
+        let mut h1 = [(0.0f32, 0.0f32); 64];
         let (chunks, rem) = rows.as_chunks::<2>();
         for &[r0, r1] in chunks {
             let (i0, i1) = (r0 as usize, r1 as usize);
             let (b0, b1) = ((col[i0] as usize) & 63, (col[i1] as usize) & 63);
             let (g0, h0v) = gh[i0];
             let (g1, h1v) = gh[i1];
-            h0[b0].0 += g0 as f64;
-            h0[b0].1 += h0v as f64;
-            h1[b1].0 += g1 as f64;
-            h1[b1].1 += h1v as f64;
+            h0[b0].0 += g0;
+            h0[b0].1 += h0v;
+            h1[b1].0 += g1;
+            h1[b1].1 += h1v;
         }
         for &i in rem {
             let i = i as usize;
             let b = (col[i] as usize) & 63;
             let (gi, hi) = gh[i];
-            h0[b].0 += gi as f64;
-            h0[b].1 += hi as f64;
+            h0[b].0 += gi;
+            h0[b].1 += hi;
         }
         for b in 0..nb {
             out[b] = (h0[b].0 + h1[b].0, h0[b].1 + h1[b].1);
         }
         return;
     }
-    let mut h0 = [(0.0f64, 0.0f64); 256];
-    let mut h1 = [(0.0f64, 0.0f64); 256];
+    let mut h0 = [(0.0f32, 0.0f32); 256];
+    let mut h1 = [(0.0f32, 0.0f32); 256];
     let (chunks, rem) = rows.as_chunks::<2>();
     for &[r0, r1] in chunks {
         let (i0, i1) = (r0 as usize, r1 as usize);
         let (b0, b1) = (col[i0] as usize, col[i1] as usize);
         let (g0, h0v) = gh[i0];
         let (g1, h1v) = gh[i1];
-        h0[b0].0 += g0 as f64;
-        h0[b0].1 += h0v as f64;
-        h1[b1].0 += g1 as f64;
-        h1[b1].1 += h1v as f64;
+        h0[b0].0 += g0;
+        h0[b0].1 += h0v;
+        h1[b1].0 += g1;
+        h1[b1].1 += h1v;
     }
     for &i in rem {
         let i = i as usize;
         let b = col[i] as usize;
         let (gi, hi) = gh[i];
-        h0[b].0 += gi as f64;
-        h0[b].1 += hi as f64;
+        h0[b].0 += gi;
+        h0[b].1 += hi;
     }
     for b in 0..nb {
         out[b] = (h0[b].0 + h1[b].0, h0[b].1 + h1[b].1);
@@ -1930,7 +1930,7 @@ fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, gh: &[(f32,
         let tn = threads().min(jobs.len() * c.d);
         if tn > 1 {
             #[derive(Clone, Copy)]
-            struct DisjointHist(*mut (f64, f64));
+            struct DisjointHist(*mut (f32, f32));
             unsafe impl Send for DisjointHist {}
             unsafe impl Sync for DisjointHist {}
 
@@ -2331,7 +2331,7 @@ fn grow_tree(
 
 fn child_sums(
     ctx: &TreeCtx<'_>,
-    hist: &[(f64, f64)],
+    hist: &[(f32, f32)],
     split: (usize, usize, u128, bool),
     gt: f64,
     ht: f64,
@@ -2347,8 +2347,8 @@ fn child_sums(
         let nz_cnt = it.nb_orig - 2;
         let (mut nz_g, mut nz_h) = (0.0f64, 0.0f64);
         for &(bg, bh) in &brow[it.b_off..it.b_off + nz_cnt] {
-            nz_g += bg;
-            nz_h += bh;
+            nz_g += bg as f64;
+            nz_h += bh as f64;
         }
         let (zg, zh) = (gt - nz_g, ht - nz_h);
         let (mut s0, mut s1) = (0.0f64, 0.0f64);
@@ -2358,8 +2358,8 @@ fn child_sums(
                 s1 += zh;
             } else {
                 let mapped = it.b_off + if ob > it.zero_bin { ob - 1 } else { ob };
-                s0 += brow[mapped].0;
-                s1 += brow[mapped].1;
+                s0 += brow[mapped].0 as f64;
+                s1 += brow[mapped].1 as f64;
             }
         }
         (s0, s1)
@@ -2370,17 +2370,17 @@ fn child_sums(
             let (mut s0, mut s1) = (0.0f64, 0.0f64);
             for (cb, &(cg, ch)) in row.iter().enumerate().take(nan_bin) {
                 if ((cat_mask >> (cb as u32)) & 1) != 0 {
-                    s0 += cg;
-                    s1 += ch;
+                    s0 += cg as f64;
+                    s1 += ch as f64;
                 }
             }
             (s0, s1)
         } else {
-            row[..=bin].iter().fold((0.0f64, 0.0f64), |(a, b), c| (a + c.0, b + c.1))
+            row[..=bin].iter().fold((0.0f64, 0.0f64), |(a, b), c| (a + c.0 as f64, b + c.1 as f64))
         };
         if default_left {
-            c0 += row[nan_bin].0;
-            c1 += row[nan_bin].1;
+            c0 += row[nan_bin].0 as f64;
+            c1 += row[nan_bin].1 as f64;
         }
         (c0, c1)
     }
@@ -2685,10 +2685,10 @@ fn best_symmetric_split(
             let mut any_right = false;
             for (u_idx, (_, _, hist)) in frontier.iter().enumerate() {
                 let row = &hist[off..off + nb];
-                gl_state[u_idx].0 += row[bin].0;
-                gl_state[u_idx].1 += row[bin].1;
+                gl_state[u_idx].0 += row[bin].0 as f64;
+                gl_state[u_idx].1 += row[bin].1 as f64;
                 let (gt, ht, parent) = node_totals[u_idx];
-                let (nan_g, nan_h) = row[nb - 1];
+                let (nan_g, nan_h) = (row[nb - 1].0 as f64, row[nb - 1].1 as f64);
                 let (gl0, hl0) = (gl_state[u_idx].0 + nan_g, gl_state[u_idx].1 + nan_h);
                 let (gr0, hr0) = (gt - gl0, ht - hl0);
                 if hl0 >= min_h && hr0 >= min_h {
@@ -2726,8 +2726,8 @@ fn best_symmetric_split(
 }
 
 /// Σg и Σh узла — по корзинам первого признака (каждая строка лежит ровно в одной).
-fn totals(bins: &Bins, hist: &[(f64, f64)]) -> (f64, f64) {
-    hist[..bins.n_bins[0]].iter().fold((0.0, 0.0), |(a, b), c| (a + c.0, b + c.1))
+fn totals(bins: &Bins, hist: &[(f32, f32)]) -> (f64, f64) {
+    hist[..bins.n_bins[0]].iter().fold((0.0, 0.0), |(a, b), c| (a + c.0 as f64, b + c.1 as f64))
 }
 
 #[inline]
@@ -2793,7 +2793,7 @@ fn best_splits_frontier(ctx: &TreeCtx<'_>, frontier: &[(usize, usize, usize, His
 /// Лучшее разбиение узла по его гистограмме (при `orig_d >= 32` и `bins >= 2048` параллелится по признакам).
 fn best_split(
     ctx: &TreeCtx<'_>,
-    hist: &[(f64, f64)],
+    hist: &[(f32, f32)],
     gt: f64,
     ht: f64,
 ) -> Option<(usize, usize, u128, bool, f64)> {
@@ -2830,7 +2830,7 @@ fn best_split(
 
 fn best_split_range(
     ctx: &TreeCtx<'_>,
-    hist: &[(f64, f64)],
+    hist: &[(f32, f32)],
     gt: f64,
     ht: f64,
     parent: f64,
@@ -2855,8 +2855,8 @@ fn best_split_range(
             let nz_cnt = it.nb_orig - 2;
             let (mut nz_g, mut nz_h) = (0.0f64, 0.0f64);
             for &(bg, bh) in &brow[it.b_off..it.b_off + nz_cnt] {
-                nz_g += bg;
-                nz_h += bh;
+                nz_g += bg as f64;
+                nz_h += bh as f64;
             }
             let (zg, zh) = (gt - nz_g, ht - nz_h);
             let (mut gl, mut hl) = (0f64, 0f64);
@@ -2865,7 +2865,8 @@ fn best_split_range(
                     (zg, zh)
                 } else {
                     let mapped = it.b_off + if ob > it.zero_bin { ob - 1 } else { ob };
-                    brow[mapped]
+                    let (g32, h32) = brow[mapped];
+                    (g32 as f64, h32 as f64)
                 };
                 gl += bg;
                 hl += bh;
@@ -2883,12 +2884,13 @@ fn best_split_range(
         }
         let col_idx = c.efb.map_or(f, |e| e.feat_to_col[f].0);
         let row = &hist[bins.offset[col_idx]..bins.offset[col_idx] + bins.n_bins[col_idx]];
-        let (nan_g, nan_h) = row[nb - 1];
+        let (nan_g, nan_h) = (row[nb - 1].0 as f64, row[nb - 1].1 as f64);
         let dirs: &[bool] = if nan_h > 0.0 { &[true, false] } else { &[true] };
 
         if c.cat_counts[f] > 0 {
             cat_order.clear();
-            for (cb, &(bg, bh)) in row.iter().enumerate().take(nb - 1) {
+            for (cb, &(bg32, bh32)) in row.iter().enumerate().take(nb - 1) {
+                let (bg, bh) = (bg32 as f64, bh32 as f64);
                 if bh > 0.0 {
                     cat_order.push((cb, bg, bh, bg / (bh + lambda)));
                 }
@@ -2918,8 +2920,8 @@ fn best_split_range(
         } else {
             let (mut gl_base, mut hl_base) = (0.0f64, 0.0f64);
             for (bin, &(bg, bh)) in row.iter().enumerate().take(nb - 2) {
-                gl_base += bg;
-                hl_base += bh;
+                gl_base += bg as f64;
+                hl_base += bh as f64;
                 for &def_left in dirs {
                     let (gl, hl) = if def_left { (gl_base + nan_g, hl_base + nan_h) } else { (gl_base, hl_base) };
                     let (gr, hr) = (gt - gl, ht - hl);
