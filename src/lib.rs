@@ -719,6 +719,13 @@ impl Model {
         }
         let nc = self.n_classes;
         let mut out = vec![0.0f32; n * nc];
+        let all_std = self.trees.iter().all(|t| matches!(t, Tree::Standard { .. }));
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = all_std && is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
+        let _ = all_std;
+
         let run_block = |x_blk: &[f32], o_blk: &mut [f32]| {
             const BLK: usize = 64;
             let m = o_blk.len() / nc;
@@ -729,9 +736,33 @@ impl Model {
             }
             for (xc, oc) in x_blk.chunks(BLK * d).zip(o_blk.chunks_mut(BLK * nc)) {
                 let rows_in_blk = oc.len() / nc;
+                let n8 = rows_in_blk / 8;
+                let rem_off = n8 * 8;
                 for (idx, t) in self.trees.iter().enumerate() {
                     let c = idx % nc;
-                    for k in 0..rows_in_blk {
+                    if use_avx2 {
+                        #[cfg(target_arch = "x86_64")]
+                        if let Tree::Standard { nodes, cat_masks } = t {
+                            for g in 0..n8 {
+                                // SAFETY: `use_avx2` проверен выше, `xc` вмещает `8 * d`.
+                                let p = unsafe { predict_8_avx2(nodes, cat_masks, &xc[g * 8 * d..(g + 1) * 8 * d], d) };
+                                for (j, &pj) in p.iter().enumerate() {
+                                    oc[(g * 8 + j) * nc + c] += pj;
+                                }
+                            }
+                            for k in rem_off..rows_in_blk {
+                                oc[k * nc + c] += t.predict(&xc[k * d..(k + 1) * d]);
+                            }
+                            continue;
+                        }
+                    }
+                    for g in 0..n8 {
+                        let p = t.predict_8(&xc[g * 8 * d..(g + 1) * 8 * d], d);
+                        for (j, &pj) in p.iter().enumerate() {
+                            oc[(g * 8 + j) * nc + c] += pj;
+                        }
+                    }
+                    for k in rem_off..rows_in_blk {
                         oc[k * nc + c] += t.predict(&xc[k * d..(k + 1) * d]);
                     }
                 }
@@ -763,16 +794,22 @@ impl Model {
         };
         if n >= 256 && n * self.trees.len() >= 32_768 {
             let t = threads();
+            #[derive(Clone, Copy)]
+            struct OutPtr(*mut f32);
+            unsafe impl Send for OutPtr {}
+            unsafe impl Sync for OutPtr {}
             let chunk = n.div_ceil(t);
-            let slices: Vec<std::sync::Mutex<&mut [f32]>> =
-                out.chunks_mut(chunk * nc).map(std::sync::Mutex::new).collect();
+            let used = n.div_ceil(chunk);
+            let out_ptr = OutPtr(out.as_mut_ptr());
             let pool = self.pool.get_or_init(|| ThreadPool::new(t));
-            pool.run(slices.len(), &|wid| {
+            pool.run(used, &|wid| {
+                let p = out_ptr;
                 let row0 = wid * chunk;
-                let mut o_chunk = slices[wid].lock().unwrap();
-                let rows_c = o_chunk.len() / nc;
+                let rows_c = (n - row0).min(chunk);
+                // SAFETY: потоки работают со строго непересекающимися диапазонами `out`.
+                let o_chunk = unsafe { std::slice::from_raw_parts_mut(p.0.add(row0 * nc), rows_c * nc) };
                 let x_chunk = &x[row0 * d..(row0 + rows_c) * d];
-                run_block(x_chunk, &mut o_chunk);
+                run_block(x_chunk, o_chunk);
             });
         } else {
             run_block(x, &mut out);
@@ -1916,12 +1953,39 @@ fn train_inner(
             }
             let k_factor = (n_classes - 1) as f32 / n_classes as f32;
             for c in 0..n_classes {
-                for i in 0..n {
-                    let p = probs_buf[i * n_classes + c];
-                    let target = if (data.y[i] as usize) == c { 1.0 } else { 0.0 };
-                    let w = if has_weights { options.weights[i] } else { 1.0 };
-                    gh[i] = ((p - target) * w, (2.0 * p * (1.0 - p) * k_factor).max(1e-6) * w);
-                    class_pred[i] = pred[i * n_classes + c];
+                if n >= 16384 {
+                    let t = threads();
+                    let chunk = n.div_ceil(t);
+                    #[derive(Clone, Copy)]
+                    struct SyncPair(*mut (f32, f32), *mut f32);
+                    unsafe impl Send for SyncPair {}
+                    unsafe impl Sync for SyncPair {}
+                    let sp = SyncPair(gh.as_mut_ptr(), class_pred.as_mut_ptr());
+                    let used = n.div_ceil(chunk);
+                    pool.run(used, &|wid| {
+                        let p = sp;
+                        let r0 = wid * chunk;
+                        let len = (n - r0).min(chunk);
+                        // SAFETY: непересекающиеся диапазоны `gh[r0..r0+len]` и `class_pred[r0..r0+len]`.
+                        let gh_c = unsafe { std::slice::from_raw_parts_mut(p.0.add(r0), len) };
+                        let cp_c = unsafe { std::slice::from_raw_parts_mut(p.1.add(r0), len) };
+                        for k in 0..len {
+                            let i = r0 + k;
+                            let pr = probs_buf[i * n_classes + c];
+                            let target = if (data.y[i] as usize) == c { 1.0 } else { 0.0 };
+                            let w = if has_weights { options.weights[i] } else { 1.0 };
+                            gh_c[k] = ((pr - target) * w, (2.0 * pr * (1.0 - pr) * k_factor).max(1e-6) * w);
+                            cp_c[k] = pred[i * n_classes + c];
+                        }
+                    });
+                } else {
+                    for i in 0..n {
+                        let p = probs_buf[i * n_classes + c];
+                        let target = if (data.y[i] as usize) == c { 1.0 } else { 0.0 };
+                        let w = if has_weights { options.weights[i] } else { 1.0 };
+                        gh[i] = ((p - target) * w, (2.0 * p * (1.0 - p) * k_factor).max(1e-6) * w);
+                        class_pred[i] = pred[i * n_classes + c];
+                    }
                 }
                 rows.clear();
                 if params.subsample < 1.0 {
