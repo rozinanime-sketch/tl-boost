@@ -20,26 +20,26 @@ Extracted from [tinyllm](https://github.com/rozinanime-sketch/tinyllm) as a stan
 
 ## Benchmark vs LightGBM / XGBoost / CatBoost
 
-Measured on the same datasets (300 trees, depth 5, `lr = 0.1`):
+Measured on the same machine and datasets under matched settings (`8 threads`, `max_bin = 64`, `300 trees`, `max_depth = 5`, `lr = 0.1`, `lambda = 1.0`):
 
 **Ranking (`LambdaRank`, 264,627 train rows / 22,085 queries, 16 features):**
 
 | Engine | top-1 | top-3 | NDCG@3 | Train time |
 |---|---|---|---|---|
-| `LightGBM` | 96.7% | 99.4% | 0.9762 | **1.3 s** |
-| **`tl-boost`** | **96.9%** | 99.3% | 0.9759 | **2.0 s** |
-| `XGBoost` | 96.7% | 99.4% | 0.9760 | 3.3 s |
-| `CatBoost (YetiRank)` | 96.7% | 99.5% | 0.9775 | 17.3 s |
+| `LightGBM` (`8 threads, 64 bins`) | 96.7% | 99.4% | 0.9762 | **1.79 s** |
+| **`tl-boost`** (`8 threads, 64 bins`) | **96.9%** | 99.3% | 0.9759 | **2.0 s** |
+| `XGBoost` (`8 threads, 64 bins`) | 96.7% | 99.4% | 0.9760 | 3.55 s |
+| `CatBoost (YetiRank)` (default bins) | 96.7% | 99.5% | 0.9775 | 17.3 s |
 
 **Binary classification (30,187 train rows, 49 features):**
 
 | Engine | Accuracy | Logloss | Train time |
 |---|---|---|---|
-| `LightGBM` | 96.6% | 0.0871 | **0.3 s** |
-| `XGBoost` | 96.2% | 0.0923 | **0.3 s** |
-| **`tl-boost` (GOSS 0.2/0.1)** | **96.78%** | 0.0882 | 0.7 s |
+| `LightGBM` (`8 threads, 64 bins`) | 96.6% | 0.0871 | **0.23 s** |
+| `XGBoost` (`8 threads, 64 bins`) | 96.2% | 0.0923 | **0.31 s** |
 | **`tl-boost` (default)** | 96.33% | 0.0925 | 0.6 s |
-| `CatBoost` | 96.5% | 0.0968 | 0.8 s |
+| **`tl-boost` (GOSS 0.2/0.1)** | **96.78%** | 0.0882 | 0.7 s |
+| `CatBoost` (default bins) | 96.5% | 0.0968 | 0.8 s |
 
 ## Quick Start
 
