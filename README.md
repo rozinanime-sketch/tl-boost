@@ -42,6 +42,7 @@ Measured on the same machine and datasets under matched settings (`8 threads`, `
 | **`tl-boost` (default)** | 96.33% | 0.0925 | **0.5 s** |
 | **`tl-boost` (GOSS 0.2/0.1)** | **96.78%** | 0.0882 | 0.7 s |
 | `CatBoost` (default bins) | 96.5% | 0.0968 | 0.8 s |
+| `forust-ml 0.4.8` (pure Rust) | 96.53% | — | 1.80 s |
 
 ## Quick Start
 
