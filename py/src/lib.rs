@@ -113,7 +113,13 @@ impl TLBooster {
         }
         let name_refs: Vec<&str> = names_owned.iter().map(String::as_str).collect();
         let w = weights.unwrap_or_default();
+        if !w.is_empty() && w.len() != ds.n() {
+            return Err(PyValueError::new_err("weights length must match y length"));
+        }
         let cat = categorical.unwrap_or_default();
+        if !cat.is_empty() && cat.len() != d {
+            return Err(PyValueError::new_err("categorical length must match number of columns"));
+        }
         let opts = TrainOptions {
             weights: &w,
             categorical: &cat,

@@ -736,7 +736,7 @@ fn train_inner(
                     m = m.max(v as usize + 1);
                 }
             }
-            cat_counts[f] = m.clamp(2, 127);
+            cat_counts[f] = m.clamp(2, 128);
         }
     }
     let mut x_bin = vec![0u8; n * d];

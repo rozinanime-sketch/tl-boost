@@ -247,3 +247,19 @@ fn efb_bundles_sparse_one_hot_features() {
     let acc = (0..te.n()).filter(|&i| (m.probability(te.row(i)) > 0.5) == (te.y[i] > 0.5)).count() as f32 / te.n() as f32;
     assert!(acc > 0.95, "efb accuracy {acc}");
 }
+
+#[test]
+fn categorical_127_category_does_not_collide_with_nan_bin() {
+    let mut x = Vec::new();
+    let mut y = Vec::new();
+    for i in 0..400 {
+        let cat = if i % 2 == 0 { 127.0 } else { 0.0 };
+        x.extend([cat, (i % 7) as f32]);
+        y.push(if cat > 100.0 { 1.0 } else { 0.0 });
+    }
+    let ds = Dataset { x, d: 2, y, groups: Vec::new() };
+    let p = Params { trees: 10, depth: 2, min_child_hessian: 0.1, ..Params::default() };
+    let m = train_with_options(&ds, Objective::Logistic, &p, &["cat", "num"], TrainOptions { weights: &[], categorical: &[true, false] });
+    assert!(m.probability(&[127.0, 1.0]) > 0.7);
+    assert!(m.probability(&[0.0, 1.0]) < 0.3);
+}
