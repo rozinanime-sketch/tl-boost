@@ -1195,12 +1195,13 @@ fn train_inner(
             if n >= 16384 {
                 let t = threads();
                 let chunk = n.div_ceil(t);
-                std::thread::scope(|sc| {
-                    for (c_idx, probs_c) in probs_buf.chunks_mut(chunk * n_classes).enumerate() {
-                        let row0 = c_idx * chunk;
-                        let pred_c = &pred[row0 * n_classes..row0 * n_classes + probs_c.len()];
-                        sc.spawn(move || softmax_chunk(pred_c, probs_c));
-                    }
+                let slices: Vec<std::sync::Mutex<&mut [f32]>> =
+                    probs_buf.chunks_mut(chunk * n_classes).map(std::sync::Mutex::new).collect();
+                pool.run(slices.len(), &|wid| {
+                    let row0 = wid * chunk;
+                    let mut probs_c = slices[wid].lock().unwrap();
+                    let pred_c = &pred[row0 * n_classes..row0 * n_classes + probs_c.len()];
+                    softmax_chunk(pred_c, &mut probs_c);
                 });
             } else {
                 softmax_chunk(&pred, &mut probs_buf);
@@ -1376,19 +1377,18 @@ fn train_inner(
                 if n >= 8192 {
                     let t = threads();
                     let chunk = n.div_ceil(t);
-                    std::thread::scope(|sc| {
-                        for (c_idx, pred_chunk) in pred.chunks_mut(chunk).enumerate() {
-                            let row0 = c_idx * chunk;
-                            let in_slice = &in_sample[row0..row0 + pred_chunk.len()];
-                            let x_slice = &data.x[row0 * d..(row0 + pred_chunk.len()) * d];
-                            let tree_ref = &tree;
-                            sc.spawn(move || {
-                                for (k, p_dst) in pred_chunk.iter_mut().enumerate() {
-                                    if !in_slice[k] {
-                                        *p_dst += tree_ref.predict(&x_slice[k * d..(k + 1) * d]);
-                                    }
-                                }
-                            });
+                    let slices: Vec<std::sync::Mutex<&mut [f32]>> =
+                        pred.chunks_mut(chunk).map(std::sync::Mutex::new).collect();
+                    let tree_ref = &tree;
+                    pool.run(slices.len(), &|wid| {
+                        let row0 = wid * chunk;
+                        let mut pred_chunk = slices[wid].lock().unwrap();
+                        let in_slice = &in_sample[row0..row0 + pred_chunk.len()];
+                        let x_slice = &data.x[row0 * d..(row0 + pred_chunk.len()) * d];
+                        for (k, p_dst) in pred_chunk.iter_mut().enumerate() {
+                            if !in_slice[k] {
+                                *p_dst += tree_ref.predict(&x_slice[k * d..(k + 1) * d]);
+                            }
                         }
                     });
                 } else {
