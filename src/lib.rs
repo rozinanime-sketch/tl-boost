@@ -2793,6 +2793,509 @@ fn split_bounds(mono: i8, wl: f64, wr: f64, bounds: (f64, f64)) -> ((f64, f64), 
     }
 }
 
+#[cfg(not(feature = "rayon"))]
+struct TreeBarrier {
+    n: usize,
+    gen: std::sync::atomic::AtomicUsize,
+    arrived: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(not(feature = "rayon"))]
+impl TreeBarrier {
+    fn new(n: usize) -> Self {
+        TreeBarrier {
+            n,
+            gen: std::sync::atomic::AtomicUsize::new(0),
+            arrived: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn wait(&self) {
+        use std::sync::atomic::Ordering;
+        let g = self.gen.load(Ordering::Acquire);
+        if self.arrived.fetch_add(1, Ordering::AcqRel) + 1 == self.n {
+            self.arrived.store(0, Ordering::Release);
+            self.gen.fetch_add(1, Ordering::Release);
+        } else {
+            let mut spin = 0u32;
+            while self.gen.load(Ordering::Acquire) == g {
+                spin += 1;
+                if spin < 256 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "rayon"))]
+#[allow(clippy::type_complexity)]
+fn grow_single_pool(
+    ctx: &TreeCtx<'_>,
+    rows: &mut [u32],
+    spare: &mut Vec<u32>,
+    gain_by_feature: &mut [f64],
+    pred: &mut [f32],
+) -> Tree {
+    use std::cell::UnsafeCell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (pool, hscratch, c, gh, p) = (ctx.pool, ctx.hscratch, ctx.c, ctx.gh, ctx.p);
+    let (bins, n, len) = (c.bins, gh.len(), rows.len());
+    let t = threads();
+    spare.resize(len, 0);
+
+    #[derive(Clone, Copy)]
+    struct SyncPtr<T>(*mut T);
+    unsafe impl<T> Send for SyncPtr<T> {}
+    unsafe impl<T> Sync for SyncPtr<T> {}
+
+    struct SyncCell<T>(UnsafeCell<T>);
+    unsafe impl<T> Sync for SyncCell<T> {}
+    impl<T> SyncCell<T> {
+        #[inline]
+        fn get(&self) -> *mut T {
+            self.0.get()
+        }
+    }
+
+    struct Shared {
+        barrier: TreeBarrier,
+        phase: AtomicUsize, // 0=hist, 1=split, 2=part, 3=done
+        hist_mode: AtomicUsize, // 0=serial, 1=feat_par, 2=node_par, 3=row_par
+        hist_jobs: SyncCell<Vec<(usize, usize)>>,
+        hist_ptrs: SyncCell<Vec<*mut (f32, f32)>>,
+        hist_next: AtomicUsize,
+        row_tasks: SyncCell<Vec<(usize, usize, usize)>>,
+        row_used: AtomicUsize,
+        split_mode: AtomicUsize, // 0=serial, 1=single_feat_par, 2=frontier_par
+        split_meta: SyncCell<Vec<(f64, f64, f64)>>,
+        split_nodes: SyncCell<Vec<(usize, *const (f32, f32))>>,
+        split_next: AtomicUsize,
+        split_cands: SyncCell<Vec<SplitCand>>,
+        part_job: SyncCell<(usize, usize, usize, usize, usize, u128, bool)>,
+        part_parts: Vec<SyncCell<(Vec<u32>, Vec<u32>)>>,
+    }
+
+    let shared = Shared {
+        barrier: TreeBarrier::new(t),
+        phase: AtomicUsize::new(0),
+        hist_mode: AtomicUsize::new(0),
+        hist_jobs: SyncCell(UnsafeCell::new(Vec::new())),
+        hist_ptrs: SyncCell(UnsafeCell::new(Vec::new())),
+        hist_next: AtomicUsize::new(0),
+        row_tasks: SyncCell(UnsafeCell::new(Vec::new())),
+        row_used: AtomicUsize::new(0),
+        split_mode: AtomicUsize::new(0),
+        split_meta: SyncCell(UnsafeCell::new(Vec::new())),
+        split_nodes: SyncCell(UnsafeCell::new(Vec::new())),
+        split_next: AtomicUsize::new(0),
+        split_cands: SyncCell(UnsafeCell::new(Vec::new())),
+        part_job: SyncCell(UnsafeCell::new((0, 0, 0, 0, 0, 0, false))),
+        part_parts: (0..t).map(|_| SyncCell(UnsafeCell::new((Vec::new(), Vec::new())))).collect(),
+    };
+
+    let rows_ptr = SyncPtr(rows.as_mut_ptr());
+    let run_hist = |wid: usize| {
+        let rp = rows_ptr;
+        let mode = shared.hist_mode.load(Ordering::Relaxed);
+        let jobs = unsafe { &*shared.hist_jobs.get() };
+        let ptrs = unsafe { &*shared.hist_ptrs.get() };
+        let rslice = unsafe { std::slice::from_raw_parts(rp.0, len) };
+        match mode {
+            0 => {
+                if wid == 0 {
+                    for (k, &(a, b)) in jobs.iter().enumerate() {
+                        let dst = unsafe { std::slice::from_raw_parts_mut(ptrs[k], hscratch.bins_total) };
+                        histogram_into(c.x_bin, c.d, bins, gh, &rslice[a..b], dst);
+                    }
+                }
+            }
+            1 => {
+                let total_tasks = jobs.len() * c.d;
+                loop {
+                    let k = shared.hist_next.fetch_add(1, Ordering::Relaxed);
+                    if k >= total_tasks {
+                        break;
+                    }
+                    let job_idx = k / c.d;
+                    let f = k % c.d;
+                    let (a, b) = jobs[job_idx];
+                    let off = bins.offset[f];
+                    let nb = bins.n_bins[f];
+                    let col = &c.hist_x_col[f * n..(f + 1) * n];
+                    let dst = unsafe { std::slice::from_raw_parts_mut(ptrs[job_idx].add(off), nb) };
+                    histogram_col_into(col, gh, &rslice[a..b], dst);
+                }
+            }
+            2 => loop {
+                let k = shared.hist_next.fetch_add(1, Ordering::Relaxed);
+                let Some(&(a, b)) = jobs.get(k) else { break };
+                let dst = unsafe { std::slice::from_raw_parts_mut(ptrs[k], hscratch.bins_total) };
+                histogram_into(c.x_bin, c.d, bins, gh, &rslice[a..b], dst);
+            },
+            _ => {
+                let tasks = unsafe { &*shared.row_tasks.get() };
+                let used = shared.row_used.load(Ordering::Relaxed);
+                if wid < used {
+                    let k0 = wid * tasks.len() / used;
+                    let k1 = (wid + 1) * tasks.len() / used;
+                    let mut local = hscratch.per_thread[wid].lock().unwrap();
+                    while local.len() < jobs.len() {
+                        local.push(vec![(0.0, 0.0); hscratch.bins_total]);
+                    }
+                    for hbuf in local.iter_mut().take(jobs.len()) {
+                        hbuf.fill((0.0, 0.0));
+                    }
+                    for &(job, a, b) in &tasks[k0..k1] {
+                        histogram_into(c.x_bin, c.d, bins, gh, &rslice[a..b], &mut local[job]);
+                    }
+                }
+            }
+        }
+    };
+
+    let run_split = |wid: usize| {
+        let mode = shared.split_mode.load(Ordering::Relaxed);
+        let meta = unsafe { &*shared.split_meta.get() };
+        let fnodes = unsafe { &*shared.split_nodes.get() };
+        let cands = unsafe { &mut *shared.split_cands.get() };
+        match mode {
+            0 => {
+                if wid == 0 {
+                    for (k, &(gt, ht, parent)) in meta.iter().enumerate() {
+                        let (nid, hp) = fnodes[k];
+                        let h = unsafe { std::slice::from_raw_parts(hp, hscratch.bins_total) };
+                        let nseed = ctx.tree_seed ^ ((nid as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                        cands[k] = best_split_range(ctx, h, gt, ht, parent, nseed, 0..c.orig_d);
+                    }
+                }
+            }
+            1 => {
+                let tn = t.min(c.orig_d / 8).max(1);
+                if wid < tn {
+                    let chunk = c.orig_d.div_ceil(tn);
+                    let f0 = wid * chunk;
+                    let f1 = (f0 + chunk).min(c.orig_d);
+                    if f0 < f1 {
+                        let (gt, ht, parent) = meta[0];
+                        let (nid, hp) = fnodes[0];
+                        let h = unsafe { std::slice::from_raw_parts(hp, hscratch.bins_total) };
+                        let nseed = ctx.tree_seed ^ ((nid as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                        cands[wid] = best_split_range(ctx, h, gt, ht, parent, nseed, f0..f1);
+                    } else {
+                        cands[wid] = None;
+                    }
+                }
+            }
+            _ => loop {
+                let k = shared.split_next.fetch_add(1, Ordering::Relaxed);
+                if k >= fnodes.len() {
+                    break;
+                }
+                let (gt, ht, parent) = meta[k];
+                let (nid, hp) = fnodes[k];
+                let h = unsafe { std::slice::from_raw_parts(hp, hscratch.bins_total) };
+                let nseed = ctx.tree_seed ^ ((nid as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                cands[k] = best_split_range(ctx, h, gt, ht, parent, nseed, 0..c.orig_d);
+            },
+        }
+    };
+
+    let run_part = |wid: usize| {
+        let rp = rows_ptr;
+        let (a, b, f, nan_bin, bin, cat_mask, default_left) = unsafe { *shared.part_job.get() };
+        let plen = b - a;
+        let pt = t.min(plen / 8192).max(1);
+        if wid >= pt {
+            return;
+        }
+        let chunk = plen.div_ceil(pt);
+        let start = a + wid * chunk;
+        let end = (a + (wid + 1) * chunk).min(b);
+        let (lvec, rvec) = unsafe { &mut *shared.part_parts[wid].get() };
+        lvec.clear();
+        rvec.clear();
+        if start >= end {
+            return;
+        }
+        let col = &c.x_col[f * n..(f + 1) * n];
+        let rslice = unsafe { std::slice::from_raw_parts(rp.0, len) };
+        for &i in &rslice[start..end] {
+            let cb = col[i as usize] as usize;
+            let go_left = if cb == nan_bin {
+                default_left
+            } else if cat_mask != 0 {
+                ((cat_mask >> (cb as u32)) & 1) != 0
+            } else {
+                cb <= bin
+            };
+            if go_left {
+                lvec.push(i);
+            } else {
+                rvec.push(i);
+            }
+        }
+    };
+
+    let tree_res: SyncCell<Option<Tree>> = SyncCell(UnsafeCell::new(None));
+    let spare_ptr = SyncPtr(spare.as_mut_ptr());
+    let pred_ptr = SyncPtr(pred.as_mut_ptr());
+    let gain_ptr = SyncPtr(gain_by_feature.as_mut_ptr());
+
+    pool.run(t, &|wid| {
+        let (rp, sp, pp, gp) = (rows_ptr, spare_ptr, pred_ptr, gain_ptr);
+        if wid > 0 {
+            loop {
+                shared.barrier.wait();
+                match shared.phase.load(Ordering::Acquire) {
+                    0 => run_hist(wid),
+                    1 => run_split(wid),
+                    2 => run_part(wid),
+                    _ => break,
+                }
+                shared.barrier.wait();
+            }
+            return;
+        }
+
+        let r_mut = unsafe { std::slice::from_raw_parts_mut(rp.0, len) };
+        let sp_mut = unsafe { std::slice::from_raw_parts_mut(sp.0, len) };
+        let pr_mut = unsafe { std::slice::from_raw_parts_mut(pp.0, n) };
+        let gn_mut = unsafe { std::slice::from_raw_parts_mut(gp.0, c.orig_d) };
+        let add = |pr: &mut [f32], rs: &[u32], v: f32| rs.iter().for_each(|&i| pr[i as usize] += v);
+
+        let dispatch_hist = |jobs_ab: &[(usize, usize)]| -> Vec<Hist> {
+            let total: usize = jobs_ab.iter().map(|&(a, b)| b - a).sum();
+            let max_job = jobs_ab.iter().map(|&(a, b)| b - a).max().unwrap_or(0);
+            let mut out: Vec<Hist>;
+            let mode = if c.d >= 24 && (1024..=131072).contains(&total) && bins.n_bins.iter().all(|&b| b <= 256) && t.min(jobs_ab.len() * c.d) > 1 {
+                out = (0..jobs_ab.len()).map(|_| hscratch.take(false)).collect();
+                1
+            } else if jobs_ab.len() >= 4 && total >= 2048 && max_job < 8192 && t.min(jobs_ab.len()) > 1 {
+                out = (0..jobs_ab.len()).map(|_| hscratch.take(true)).collect();
+                2
+            } else if t.min(total / 2048).max(1) > 1 {
+                let rt = t.min(total / 2048).max(1);
+                let piece = (total / rt).max(1024);
+                let rtasks = unsafe { &mut *shared.row_tasks.get() };
+                rtasks.clear();
+                for (k, &(a, b)) in jobs_ab.iter().enumerate() {
+                    let mut pos = a;
+                    while pos < b {
+                        let end = (pos + piece).min(b);
+                        rtasks.push((k, pos, end));
+                        pos = end;
+                    }
+                }
+                shared.row_used.store(rt.min(rtasks.len()), Ordering::Relaxed);
+                out = (0..jobs_ab.len()).map(|_| hscratch.take(true)).collect();
+                3
+            } else {
+                out = (0..jobs_ab.len()).map(|_| hscratch.take(true)).collect();
+                0
+            };
+            unsafe {
+                *shared.hist_jobs.get() = jobs_ab.to_vec();
+                *shared.hist_ptrs.get() = out.iter_mut().map(|h| h.as_mut_ptr()).collect();
+            }
+            shared.hist_next.store(0, Ordering::Relaxed);
+            shared.hist_mode.store(mode, Ordering::Relaxed);
+            shared.phase.store(0, Ordering::Release);
+            shared.barrier.wait();
+            run_hist(0);
+            shared.barrier.wait();
+            if mode == 3 {
+                let used = shared.row_used.load(Ordering::Relaxed);
+                for slot in hscratch.per_thread.iter().take(used) {
+                    let local = slot.lock().unwrap();
+                    for (dst, src) in out.iter_mut().zip(local.iter().take(jobs_ab.len())) {
+                        for (o, v) in dst.iter_mut().zip(src.iter()) {
+                            o.0 += v.0;
+                            o.1 += v.1;
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        let mut nodes = vec![Node::leaf(0.0)];
+        let mut node_meta = vec![(0.0f64, (f64::NEG_INFINITY, f64::INFINITY))];
+        let mut cat_masks = Vec::new();
+        let root = dispatch_hist(&[(0, len)]).pop().expect("one job");
+        let mut frontier: Vec<(usize, usize, usize, Hist)> = vec![(0, 0, len, root)];
+
+        for level in 0..p.depth {
+            let last = level + 1 == p.depth;
+            let (lambda, alpha) = (p.lambda as f64, p.alpha as f64);
+            let mut meta_vec = Vec::with_capacity(frontier.len());
+            let mut fnode_vec = Vec::with_capacity(frontier.len());
+            for &(nid, _, _, ref h) in &frontier {
+                let (gt, ht) = totals(bins, h);
+                let gs = soft_thresh(gt, alpha);
+                meta_vec.push((gt, ht, gs * gs / (ht + lambda)));
+                fnode_vec.push((nid, h.as_ptr()));
+            }
+            let (smode, cand_len) = if frontier.len() == 1 && c.orig_d >= 32 && bins.total >= 2048 && t.min(c.orig_d / 8).max(1) > 1 {
+                (1, t.min(c.orig_d / 8).max(1))
+            } else if frontier.len() > 1 && bins.total * frontier.len() >= 4096 {
+                (2, frontier.len())
+            } else {
+                (0, frontier.len())
+            };
+            unsafe {
+                *shared.split_meta.get() = meta_vec;
+                *shared.split_nodes.get() = fnode_vec;
+                let sc = &mut *shared.split_cands.get();
+                sc.clear();
+                sc.resize(cand_len, None);
+            }
+            shared.split_next.store(0, Ordering::Relaxed);
+            shared.split_mode.store(smode, Ordering::Relaxed);
+            shared.phase.store(1, Ordering::Release);
+            shared.barrier.wait();
+            run_split(0);
+            shared.barrier.wait();
+
+            let mut node_splits: Vec<(f64, f64, SplitCand)> = Vec::with_capacity(frontier.len());
+            let meta_ref = unsafe { &*shared.split_meta.get() };
+            let cands_ref = unsafe { &*shared.split_cands.get() };
+            if smode == 1 {
+                let mut best: SplitCand = None;
+                for &cand in cands_ref.iter().flatten() {
+                    if best.is_none_or(|b| cand.4 > b.4 || (cand.4 == b.4 && cand.0 < b.0)) {
+                        best = Some(cand);
+                    }
+                }
+                node_splits.push((meta_ref[0].0, meta_ref[0].1, best));
+            } else {
+                for (&(gt, ht, _), &cand) in meta_ref.iter().zip(cands_ref.iter()) {
+                    node_splits.push((gt, ht, cand));
+                }
+            }
+
+            let mut split = Vec::new();
+            for ((node, a, b, hist), (gt, ht, cand)) in frontier.into_iter().zip(node_splits) {
+                let (pw, bnd) = node_meta[node];
+                let Some((f, bin, cat_mask, default_left, gain)) = cand else {
+                    let (_, v) = leaf_smoothed_clamped(gt, ht, pw, bnd, p);
+                    nodes[node] = Node::leaf(v);
+                    add(pr_mut, &r_mut[a..b], v);
+                    hscratch.put(hist);
+                    continue;
+                };
+                gn_mut[f] += gain;
+                let col = &c.x_col[f * n..(f + 1) * n];
+                let nan_bin = c.orig_n_bins[f] - 1;
+                let m = a + if b - a < 65536 {
+                    let (mut m_i, mut k_i) = (0, 0);
+                    for ti in a..b {
+                        let i = r_mut[ti];
+                        let cb = col[i as usize] as usize;
+                        let go_left = if cb == nan_bin {
+                            default_left
+                        } else if cat_mask != 0 {
+                            ((cat_mask >> (cb as u32)) & 1) != 0
+                        } else {
+                            cb <= bin
+                        };
+                        if go_left {
+                            r_mut[a + m_i] = i;
+                            m_i += 1;
+                        } else {
+                            sp_mut[k_i] = i;
+                            k_i += 1;
+                        }
+                    }
+                    r_mut[a + m_i..b].copy_from_slice(&sp_mut[..k_i]);
+                    m_i
+                } else {
+                    unsafe { *shared.part_job.get() = (a, b, f, nan_bin, bin, cat_mask, default_left); }
+                    shared.phase.store(2, Ordering::Release);
+                    shared.barrier.wait();
+                    run_part(0);
+                    shared.barrier.wait();
+                    let pt = t.min((b - a) / 8192).max(1);
+                    let mut m_i = 0usize;
+                    let mut r_off = 0usize;
+                    for slot in shared.part_parts.iter().take(pt) {
+                        let (lvec, _) = unsafe { &*slot.get() };
+                        r_mut[a + m_i..a + m_i + lvec.len()].copy_from_slice(lvec);
+                        m_i += lvec.len();
+                    }
+                    for slot in shared.part_parts.iter().take(pt) {
+                        let (_, rvec) = unsafe { &*slot.get() };
+                        sp_mut[r_off..r_off + rvec.len()].copy_from_slice(rvec);
+                        r_off += rvec.len();
+                    }
+                    r_mut[a + m_i..b].copy_from_slice(&sp_mut[..r_off]);
+                    m_i
+                };
+                let (gl, hl) = child_sums(ctx, &hist, (f, bin, cat_mask, default_left), gt, ht);
+                let (li, ri) = (nodes.len(), nodes.len() + 1);
+                let (wl_raw, vl) = leaf_smoothed_clamped(gl, hl, pw, bnd, p);
+                let (wr_raw, vr) = leaf_smoothed_clamped(gt - gl, ht - hl, pw, bnd, p);
+                let mono = ctx.monotone.get(f).copied().unwrap_or(0);
+                let (bl, br) = split_bounds(mono, wl_raw, wr_raw, bnd);
+                nodes.push(Node::leaf(vl));
+                nodes.push(Node::leaf(vr));
+                node_meta.push((wl_raw, bl));
+                node_meta.push((wr_raw, br));
+                let cat_idx = if cat_mask != 0 {
+                    let ci = cat_masks.len();
+                    cat_masks.push(cat_mask);
+                    Some(ci)
+                } else {
+                    None
+                };
+                let threshold = if cat_mask != 0 { 0.0 } else { c.edges[f][bin] };
+                nodes[node] = Node::split(f, threshold, cat_idx, li, ri, default_left);
+                if last {
+                    add(pr_mut, &r_mut[a..m], vl);
+                    add(pr_mut, &r_mut[m..b], vr);
+                    hscratch.put(hist);
+                    continue;
+                }
+                split.push((li, ri, a, m, b, hist, m - a <= b - m));
+            }
+            if split.is_empty() {
+                frontier = Vec::new();
+                break;
+            }
+            let small_ab: Vec<(usize, usize)> =
+                split.iter().map(|&(_, _, a, m, b, _, left)| if left { (a, m) } else { (m, b) }).collect();
+            let small = dispatch_hist(&small_ab);
+            frontier = Vec::new();
+            for ((li, ri, a, m, b, mut hist, left), hs) in split.into_iter().zip(small) {
+                for (pa, sb) in hist.iter_mut().zip(&hs) {
+                    pa.0 -= sb.0;
+                    pa.1 -= sb.1;
+                }
+                let (hl_, hr_) = if left { (hs, hist) } else { (hist, hs) };
+                frontier.push((li, a, m, hl_));
+                frontier.push((ri, m, b, hr_));
+            }
+        }
+        for (node, a, b, hist) in frontier {
+            let (gt, ht) = totals(bins, &hist);
+            let (pw, bnd) = node_meta[node];
+            let (_, v) = leaf_smoothed_clamped(gt, ht, pw, bnd, p);
+            nodes[node] = Node::leaf(v);
+            add(pr_mut, &r_mut[a..b], v);
+            hscratch.put(hist);
+        }
+        unsafe { *tree_res.get() = Some(Tree::Standard { nodes, cat_masks }); }
+        shared.phase.store(3, Ordering::Release);
+        shared.barrier.wait();
+    });
+
+    tree_res.0.into_inner().unwrap()
+}
+
 /// Одно дерево по уровням: у каждого узла — свой отрезок общего списка строк и гистограмма
 /// (g, h) по корзинам. Гистограмму строим только меньшему ребёнку, у большего она — родитель
 /// минус меньший. Значение листа сразу прибавляется к `pred` его строк.
@@ -2804,6 +3307,10 @@ fn grow(
     gain_by_feature: &mut [f64],
     pred: &mut [f32],
 ) -> Tree {
+    #[cfg(not(feature = "rayon"))]
+    if ctx.p.depth > 0 && threads() > 1 && rows.len() >= 2048 {
+        return grow_single_pool(ctx, rows, spare, gain_by_feature, pred);
+    }
     let (pool, hscratch, c, gh, p) = (ctx.pool, ctx.hscratch, ctx.c, ctx.gh, ctx.p);
     let (bins, n, len) = (c.bins, gh.len(), rows.len());
     let mut nodes = vec![Node::leaf(0.0)];
