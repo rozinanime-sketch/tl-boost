@@ -352,3 +352,99 @@ fn quantile_regression_orders_p10_and_p90() {
     let back = Model::load(&p10.save()).unwrap();
     assert_eq!(back.predict(&[0.5]), q10);
 }
+
+#[test]
+fn predict_batch_matches_predict_with_categorical_and_nan() {
+    let mut r = Lcg(99);
+    let n = 600;
+    let d = 3;
+    let mut x = Vec::with_capacity(n * d);
+    let mut y = Vec::with_capacity(n);
+    for i in 0..n {
+        let cat = (i % 6) as f32;
+        let num = r.next() * 2.0 - 1.0;
+        let sparse = if i % 5 == 0 { f32::NAN } else { r.next() };
+        let label = if (cat == 1.0 || cat == 4.0) && num > -0.2 { 1.0 } else { 0.0 };
+        x.extend_from_slice(&[if i % 11 == 0 { f32::NAN } else { cat }, num, sparse]);
+        y.push(label);
+    }
+    let ds = Dataset { x: x.clone(), d, y, groups: Vec::new() };
+    let opts = tl_boost::TrainOptions {
+        weights: &[],
+        categorical: &[true, false, false],
+    };
+    let m = tl_boost::train_with_options(
+        &ds,
+        Objective::Logistic,
+        &Params { trees: 40, depth: 4, ..Params::default() },
+        &["cat", "num", "sparse"],
+        opts,
+    );
+    let batch = m.predict_batch(&x, d);
+    assert_eq!(batch.len(), n);
+    for i in 0..n {
+        let single = m.predict(&x[i * d..(i + 1) * d]);
+        assert!((batch[i] - single).abs() < 1e-5, "row {i}: batch={} single={single}", batch[i]);
+    }
+}
+
+#[test]
+fn edge_cases_single_row_constant_and_all_nan_features() {
+    // 1 строка
+    let ds1 = Dataset { x: vec![1.0, 2.0], d: 2, y: vec![3.0], groups: Vec::new() };
+    let m1 = train(&ds1, Objective::Regression, &Params { trees: 5, ..Params::default() }, &["a", "b"]);
+    assert!(m1.predict(&[1.0, 2.0]).is_finite());
+
+    // Константный столбец + полностью NaN столбец
+    let ds2 = Dataset {
+        x: vec![
+            5.0, f32::NAN, 0.1,
+            5.0, f32::NAN, 0.2,
+            5.0, f32::NAN, 0.8,
+            5.0, f32::NAN, 0.9,
+        ],
+        d: 3,
+        y: vec![0.0, 0.0, 1.0, 1.0],
+        groups: Vec::new(),
+    };
+    let m2 = train(&ds2, Objective::Logistic, &Params { trees: 10, min_child_hessian: 0.1, ..Params::default() }, &["const", "all_nan", "sig"]);
+    let p_low = m2.probability(&[5.0, f32::NAN, 0.1]);
+    let p_high = m2.probability(&[5.0, f32::NAN, 0.9]);
+    assert!(p_low.is_finite() && p_high.is_finite() && p_high > p_low, "p_low={p_low} p_high={p_high}");
+}
+
+#[test]
+fn efb_categorical_mvs_nan_combination() {
+    let mut r = Lcg(123);
+    let n = 800;
+    let d = 6; // 4 разреженных one-hot + 1 категориальный + 1 числовой с NaN
+    let mut x = vec![0.0f32; n * d];
+    let mut y = Vec::with_capacity(n);
+    for i in 0..n {
+        let oh = i % 4;
+        x[i * d + oh] = 1.0;
+        let cat = (i % 5) as f32;
+        let num = if i % 9 == 0 { f32::NAN } else { r.next() };
+        x[i * d + 4] = cat;
+        x[i * d + 5] = num;
+        y.push(if oh < 2 || cat == 3.0 { 1.0 } else { 0.0 });
+    }
+    let ds = Dataset { x: x.clone(), d, y, groups: Vec::new() };
+    let opts = tl_boost::TrainOptions {
+        weights: &[],
+        categorical: &[false, false, false, false, true, false],
+    };
+    let p = Params {
+        trees: 35,
+        depth: 4,
+        subsample: 0.7,
+        mvs: true,
+        ..Params::default()
+    };
+    let m = tl_boost::train_with_options(&ds, Objective::Logistic, &p, &["o0", "o1", "o2", "o3", "cat", "num"], opts);
+    let batch = m.predict_batch(&x, d);
+    for i in 0..n {
+        let single = m.predict(&x[i * d..(i + 1) * d]);
+        assert!((batch[i] - single).abs() < 1e-5);
+    }
+}

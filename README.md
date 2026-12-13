@@ -15,9 +15,9 @@ Extracted from [tinyllm](https://github.com/rozinanime-sketch/tinyllm) as a stan
   * `Objective::Multiclass` (Softmax with Friedman $(K-1)/K$ hessian and class-prior logits)
   * `Objective::LambdaRank` (group-wise Learning-to-Rank optimizing $\Delta\text{NDCG}$, with precomputed `IDCG`/discount tables)
 * **Tree growth modes:** level-wise (`depth`), **leaf-wise** (`max_leaves`), and **symmetric / oblivious trees** (`symmetric: true`).
-* **Histogram binning + LightGBM-style subtraction + EFB:** builds histograms only for the smaller child node (`parent - smaller_child`) with pre-allocated scratch arena and Exclusive Feature Bundling (`EFB`), plus compact 16-byte tree nodes for cache-friendly `predict_batch`.
+* **Histogram binning + LightGBM-style subtraction + EFB:** builds `(f64, f64)` histograms (16B/bin for overflow-free precision across large sums) only for the smaller child node (`parent - smaller_child`) with pre-allocated scratch arena and Exclusive Feature Bundling (`EFB`), plus compact 16-byte tree nodes for cache-friendly AVX2 `predict_batch` (including mixed numeric + categorical trees).
 * **Missing value (`NaN`) & categorical features:** learns optimal `default_left` direction and optimal subset splits (`g / (h + λ)` ordering) per split.
-* **Sample weights & regularization:** `TrainOptions { weights, categorical }`, L2 (`lambda`), L1 (`alpha` soft-thresholding), `min_split_gain` ($\gamma$), `min_child_hessian`, `subsample`, `colsample`, **GOSS** (`goss_top`, `goss_other`), and **MVS** (`mvs: true`, `mvs_reg`).
+* **Sample weights & regularization:** `TrainOptions { weights, categorical }`, L2 (`lambda`), L1 (`alpha` soft-thresholding), `min_split_gain` ($\gamma$), `min_child_hessian`, `subsample`, `colsample`, **GOSS** (`goss_top`, `goss_other`), and **MVS** (`mvs: true`, `mvs_reg`, with `p >= 0.05` stability clamp).
 * **Python bindings (`py/`):** optional `PyO3` / `maturin` package (`pip install ./py`) keeping the core Rust crate 100% dependency-free.
 * **Early stopping:** `train_with_early_stopping` with validation dataset and `patience`.
 * **Deterministic multithreading:** `std::thread::scope` with fixed reduction order for bit-exact reproducibility by `seed` (or optional `--features rayon`).

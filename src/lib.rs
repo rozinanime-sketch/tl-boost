@@ -292,9 +292,9 @@ impl Tree {
         match self {
             Tree::Standard { nodes, cat_masks } => {
                 #[cfg(target_arch = "x86_64")]
-                if cat_masks.is_empty() && is_x86_feature_detected!("avx2") {
+                if is_x86_feature_detected!("avx2") {
                     // SAFETY: проверен `is_x86_feature_detected!("avx2")`, длины `xc >= 8 * d` гарантированы вызывающим.
-                    return unsafe { predict_8_avx2(nodes, xc, d) };
+                    return unsafe { predict_8_avx2(nodes, cat_masks, xc, d) };
                 }
                 let mut idx = [0usize; 8];
                 if cat_masks.is_empty() {
@@ -345,7 +345,7 @@ impl Tree {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn predict_8_avx2(nodes: &[Node], xc: &[f32], d: usize) -> [f32; 8] {
+unsafe fn predict_8_avx2(nodes: &[Node], cat_masks: &[u128], xc: &[f32], d: usize) -> [f32; 8] {
     use std::arch::x86_64::*;
     let mut idx = [0usize; 8];
     let base = xc.as_ptr();
@@ -363,9 +363,10 @@ unsafe fn predict_8_avx2(nodes: &[Node], xc: &[f32], d: usize) -> [f32; 8] {
         if (ns[0].left | ns[1].left | ns[2].left | ns[3].left | ns[4].left | ns[5].left | ns[6].left | ns[7].left) == 0 {
             return [ns[0].val(), ns[1].val(), ns[2].val(), ns[3].val(), ns[4].val(), ns[5].val(), ns[6].val(), ns[7].val()];
         }
+        let tv = |n: Node| if n.is_cat() { 0.0 } else { n.val() };
         let thrs = _mm256_set_ps(
-            ns[7].val(), ns[6].val(), ns[5].val(), ns[4].val(),
-            ns[3].val(), ns[2].val(), ns[1].val(), ns[0].val(),
+            tv(ns[7]), tv(ns[6]), tv(ns[5]), tv(ns[4]),
+            tv(ns[3]), tv(ns[2]), tv(ns[1]), tv(ns[0]),
         );
         let vs = _mm256_set_ps(
             *base.add(7 * d + ns[7].feature_idx()),
@@ -384,6 +385,19 @@ unsafe fn predict_8_avx2(nodes: &[Node], xc: &[f32], d: usize) -> [f32; 8] {
             for (k, &n) in ns.iter().enumerate() {
                 if ((nan >> k) & 1) != 0 && n.default_left() {
                     go_left |= 1 << k;
+                }
+            }
+        }
+        if !cat_masks.is_empty() {
+            for (k, &n) in ns.iter().enumerate() {
+                if n.left != 0 && n.is_cat() {
+                    let v = *base.add(k * d + n.feature_idx());
+                    let cat_go = split_go_left(v, 0.0, *cat_masks.get_unchecked(n.cat_idx()), n.default_left());
+                    if cat_go {
+                        go_left |= 1 << k;
+                    } else {
+                        go_left &= !(1 << k);
+                    }
                 }
             }
         }
@@ -460,16 +474,16 @@ impl Model {
         };
         let mut out = vec![base_v; n];
         let step = self.n_classes.max(1);
-        let all_std_num = self
+        let all_std = self
             .trees
             .iter()
             .step_by(step)
-            .all(|t| matches!(t, Tree::Standard { cat_masks, .. } if cat_masks.is_empty()));
+            .all(|t| matches!(t, Tree::Standard { .. }));
         #[cfg(target_arch = "x86_64")]
-        let use_avx2 = all_std_num && is_x86_feature_detected!("avx2");
+        let use_avx2 = all_std && is_x86_feature_detected!("avx2");
         #[cfg(not(target_arch = "x86_64"))]
         let use_avx2 = false;
-        let _ = all_std_num;
+        let _ = all_std;
 
         let run_block = |x_blk: &[f32], o_blk: &mut [f32]| {
             const BLK: usize = 64;
@@ -479,10 +493,10 @@ impl Model {
                 for t in self.trees.iter().step_by(step) {
                     if use_avx2 {
                         #[cfg(target_arch = "x86_64")]
-                        if let Tree::Standard { nodes, .. } = t {
+                        if let Tree::Standard { nodes, cat_masks } = t {
                             for (k, o_arr) in o8.iter_mut().enumerate() {
                                 // SAFETY: `use_avx2` проверен выше, `xc` вмещает `8 * d`.
-                                let p = unsafe { predict_8_avx2(nodes, &xc[k * 8 * d..(k + 1) * 8 * d], d) };
+                                let p = unsafe { predict_8_avx2(nodes, cat_masks, &xc[k * 8 * d..(k + 1) * 8 * d], d) };
                                 for j in 0..8 {
                                     o_arr[j] += p[j];
                                 }
