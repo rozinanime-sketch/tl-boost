@@ -4477,15 +4477,65 @@ fn best_split_vec(ctx: &TreeCtx<'_>, hists: &[Hist], node_id: usize) -> SplitCan
             if nb < 3 || !ctx.features[f] || !node_col_keep(nseed, f, p.colsample_bynode) {
                 continue;
             }
-            if c.cat_counts[f] > 0 || c.efb.is_some_and(|e| e.feat_to_col[f].1.is_some()) {
+            if c.cat_counts[f] > 0 {
                 continue;
             }
-            let col_idx = c.efb.map_or(f, |e| e.feat_to_col[f].0);
-            let off = c.bins.offset[col_idx];
             let m = nb - 2;
             if m > 64 {
                 continue;
             }
+            if let Some((col_idx, Some(item_idx))) = c.efb.map(|e| e.feat_to_col[f]) {
+                let EfbCol::Bundle(ref items) = c.efb.unwrap().cols[col_idx] else { continue };
+                let it = &items[item_idx];
+                let nz_cnt = it.nb_orig - 2;
+                scores[..m].fill(0.0);
+                hl_tot[..m].fill(0.0);
+                let mut ht_tot = 0.0f32;
+                for cls in 0..k {
+                    let brow = &hists[cls][c.bins.offset[col_idx]..c.bins.offset[col_idx] + c.bins.n_bins[col_idx]];
+                    let (mut nz_g, mut nz_h) = (0.0f32, 0.0f32);
+                    for &(bg, bh) in &brow[it.b_off..it.b_off + nz_cnt] {
+                        nz_g += bg;
+                        nz_h += bh;
+                    }
+                    let (gt, ht) = (gt_k[cls] as f32, ht_k[cls] as f32);
+                    let (zg, zh) = (gt - nz_g, ht - nz_h);
+                    ht_tot += ht;
+                    let (mut gl_b, mut hl_b) = (0.0f32, 0.0f32);
+                    for ob in 0..m {
+                        let (bg, bh) = if ob == it.zero_bin {
+                            (zg, zh)
+                        } else {
+                            let mapped = it.b_off + if ob > it.zero_bin { ob - 1 } else { ob };
+                            brow[mapped]
+                        };
+                        gl_b += bg;
+                        hl_b += bh;
+                        let (gr, hr) = (gt - gl_b, ht - hl_b);
+                        if alpha32 <= 0.0 {
+                            scores[ob] += gl_b * gl_b / (hl_b + lam32) + gr * gr / (hr + lam32);
+                        } else {
+                            let (gls, grs) = (soft_thresh(gl_b as f64, alpha), soft_thresh(gr as f64, alpha));
+                            scores[ob] += (gls * gls / (hl_b as f64 + lambda) + grs * grs / (hr as f64 + lambda)) as f32;
+                        }
+                        hl_tot[ob] += hl_b;
+                    }
+                }
+                for ob in 0..m {
+                    let hl = hl_tot[ob];
+                    let hr = ht_tot - hl;
+                    if hl < min_h32 || hr < min_h32 {
+                        continue;
+                    }
+                    let gain = scores[ob] as f64 - parent_sum - gamma;
+                    if gain > 1e-9 && best.is_none_or(|(_, _, _, _, b)| gain > b) {
+                        best = Some((f, ob, 0, true, gain));
+                    }
+                }
+                continue;
+            }
+            let col_idx = c.efb.map_or(f, |e| e.feat_to_col[f].0);
+            let off = c.bins.offset[col_idx];
             let any_nan = hists.iter().any(|h| h[off + nb - 1].1 > 0.0);
             let dirs: &[bool] = if any_nan { &[true, false] } else { &[true] };
             for &def_left in dirs {
