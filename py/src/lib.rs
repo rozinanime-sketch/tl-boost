@@ -84,6 +84,7 @@ impl TLBooster {
         goss_other = 1.0,
         max_leaves = 0,
         quantile = 0.5,
+        vector_leaf = false,
         seed = 1
     ))]
     #[allow(clippy::too_many_arguments)]
@@ -105,6 +106,7 @@ impl TLBooster {
         goss_other: f32,
         max_leaves: usize,
         quantile: f32,
+        vector_leaf: bool,
         seed: u64,
     ) -> PyResult<Self> {
         let obj = parse_objective(objective)?;
@@ -125,6 +127,7 @@ impl TLBooster {
             goss_other,
             max_leaves,
             quantile,
+            vector_leaf,
             seed,
             ..Params::default()
         };
@@ -228,6 +231,11 @@ impl TLBooster {
     fn save(&self) -> PyResult<String> {
         let m = self.model.as_ref().ok_or_else(|| PyValueError::new_err("model is not fitted"))?;
         Ok(m.save())
+    }
+
+    fn to_xgboost_json(&self) -> PyResult<String> {
+        let m = self.model.as_ref().ok_or_else(|| PyValueError::new_err("model is not fitted"))?;
+        Ok(m.export_xgboost_json())
     }
 
     #[classmethod]

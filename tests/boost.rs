@@ -610,3 +610,48 @@ fn tree_shap_contribs_sum_to_prediction() {
         assert_eq!(&batch[..4], m.predict_contribs(ds.row(0)).as_slice());
     }
 }
+
+#[test]
+fn export_xgboost_json_contains_valid_structure() {
+    let ds = xor(400, 808);
+    let m = train(&ds, Objective::Logistic, &Params { trees: 5, depth: 3, ..Params::default() }, &["a", "b", "c"]);
+    let json = m.export_xgboost_json();
+    assert!(json.contains("\"version\":[2,0,0]"));
+    assert!(json.contains("\"binary:logistic\""));
+    assert!(json.contains("\"left_children\""));
+    assert!(json.contains("\"split_conditions\""));
+
+    let ms = train(&ds, Objective::Logistic, &Params { trees: 2, depth: 2, symmetric: true, ..Params::default() }, &["a", "b", "c"]);
+    let jsons = ms.export_xgboost_json();
+    assert!(jsons.contains("\"num_nodes\":\"7\""));
+}
+
+#[test]
+fn vector_leaf_multiclass_learns_and_roundtrips() {
+    let mut r = Lcg(909);
+    let n = 600;
+    let mut x = Vec::with_capacity(n * 2);
+    let mut y = Vec::with_capacity(n);
+    for _ in 0..n {
+        let a = r.next();
+        let b = r.next();
+        x.extend_from_slice(&[a, b]);
+        y.push(if a + b < 0.7 { 0.0 } else if a > b { 1.0 } else { 2.0 });
+    }
+    let ds = Dataset { x: x.clone(), d: 2, y, groups: Vec::new() };
+    let p = Params { trees: 40, depth: 4, vector_leaf: true, ..Params::default() };
+    let m = train(&ds, Objective::Multiclass, &p, &["a", "b"]);
+    assert_eq!(m.n_trees(), 40);
+    let acc = (0..n).filter(|&i| m.predict_class(ds.row(i)) == ds.y[i] as usize).count() as f32 / n as f32;
+    assert!(acc > 0.90, "vector_leaf acc={acc}");
+
+    let batch_p = m.predict_proba_batch(&x, 2);
+    for i in 0..10 {
+        let single_p = m.predict_proba(ds.row(i));
+        for c in 0..3 {
+            assert!((batch_p[i * 3 + c] - single_p[c]).abs() < 1e-5);
+        }
+    }
+    let back = Model::load(&m.save()).unwrap();
+    assert_eq!(back.predict_proba(ds.row(0)), m.predict_proba(ds.row(0)));
+}

@@ -105,6 +105,8 @@ pub struct Params {
     pub mvs: bool,
     /// Коэффициент регуляризации μ при гессиане в MVS (`sqrt(g^2 + μ * h^2)`).
     pub mvs_reg: f32,
+    /// Многовыходные (векторные) листья для `Objective::Multiclass`: 1 дерево на итерацию вместо `n_classes`.
+    pub vector_leaf: bool,
     /// Затравка для выбора строк и признаков.
     pub seed: u64,
 }
@@ -132,6 +134,7 @@ impl Default for Params {
             symmetric: false,
             mvs: false,
             mvs_reg: 0.1,
+            vector_leaf: false,
             seed: 1,
         }
     }
@@ -248,40 +251,44 @@ fn split_go_left(v: f32, threshold: f32, cat_mask: u128, default_left: bool) -> 
 enum Tree {
     Standard { nodes: Vec<Node>, cat_masks: Vec<u128> },
     Symmetric { levels: Vec<SymSplit>, leaves: Vec<f32> },
+    VectorLeaf { nodes: Vec<Node>, cat_masks: Vec<u128>, k: usize, leaves: Vec<f32> },
+}
+
+#[inline]
+fn std_predict(nodes: &[Node], cat_masks: &[u128], row: &[f32]) -> f32 {
+    let mut i = 0usize;
+    if cat_masks.is_empty() {
+        loop {
+            let n = nodes[i];
+            if n.left == 0 {
+                return n.val();
+            }
+            let v = row[n.feature_idx()];
+            let go_left = if v.is_nan() { n.default_left() } else { v <= n.val() };
+            i = if go_left { n.left } else { n.right } as usize;
+        }
+    }
+    loop {
+        let n = nodes[i];
+        if n.is_leaf() {
+            return n.val();
+        }
+        let v = row[n.feature_idx()];
+        let (thr, mask) = if n.is_cat() {
+            (0.0, cat_masks[n.cat_idx()])
+        } else {
+            (n.val(), 0)
+        };
+        let go_left = split_go_left(v, thr, mask, n.default_left());
+        i = if go_left { n.left } else { n.right } as usize;
+    }
 }
 
 impl Tree {
     #[inline]
     fn predict(&self, row: &[f32]) -> f32 {
         match self {
-            Tree::Standard { nodes, cat_masks } => {
-                let mut i = 0usize;
-                if cat_masks.is_empty() {
-                    loop {
-                        let n = nodes[i];
-                        if n.left == 0 {
-                            return n.val();
-                        }
-                        let v = row[n.feature_idx()];
-                        let go_left = if v.is_nan() { n.default_left() } else { v <= n.val() };
-                        i = if go_left { n.left } else { n.right } as usize;
-                    }
-                }
-                loop {
-                    let n = nodes[i];
-                    if n.is_leaf() {
-                        return n.val();
-                    }
-                    let v = row[n.feature_idx()];
-                    let (thr, mask) = if n.is_cat() {
-                        (0.0, cat_masks[n.cat_idx()])
-                    } else {
-                        (n.val(), 0)
-                    };
-                    let go_left = split_go_left(v, thr, mask, n.default_left());
-                    i = if go_left { n.left } else { n.right } as usize;
-                }
-            }
+            Tree::Standard { nodes, cat_masks } => std_predict(nodes, cat_masks, row),
             Tree::Symmetric { levels, leaves } => {
                 let mut idx = 0usize;
                 for lv in levels {
@@ -289,6 +296,21 @@ impl Tree {
                     idx = (idx << 1) | usize::from(!go_left);
                 }
                 leaves[idx]
+            }
+            Tree::VectorLeaf { nodes, cat_masks, k, leaves } => {
+                let leaf_idx = std_predict(nodes, cat_masks, row) as usize;
+                leaves[leaf_idx * k]
+            }
+        }
+    }
+
+    #[inline]
+    fn predict_vec(&self, row: &[f32], dst: &mut [f32]) {
+        if let Tree::VectorLeaf { nodes, cat_masks, k, leaves } = self {
+            let leaf_idx = std_predict(nodes, cat_masks, row) as usize;
+            let src = &leaves[leaf_idx * k..(leaf_idx + 1) * k];
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d += s;
             }
         }
     }
@@ -299,6 +321,14 @@ impl Tree {
         let r = |k: usize| &xc[k * d..(k + 1) * d];
         match self {
             Tree::Standard { nodes, cat_masks } => {
+                #[cfg(target_arch = "x86_64")]
+                if is_x86_feature_detected!("avx2") {
+                    // SAFETY: проверен `is_x86_feature_detected!("avx2")`, длины `xc >= 8 * d` гарантированы вызывающим.
+                    return unsafe { predict_8_avx2(nodes, cat_masks, xc, d) };
+                }
+                predict_8_scalar(nodes, cat_masks, xc, d)
+            }
+            Tree::VectorLeaf { nodes, cat_masks, .. } => {
                 #[cfg(target_arch = "x86_64")]
                 if is_x86_feature_detected!("avx2") {
                     // SAFETY: проверен `is_x86_feature_detected!("avx2")`, длины `xc >= 8 * d` гарантированы вызывающим.
@@ -461,6 +491,17 @@ impl Tree {
         match self {
             Tree::Standard { nodes, cat_masks } => walk_std(nodes, cat_masks, 0, 1.0, &init_path, &mut ctx),
             Tree::Symmetric { levels, leaves } => walk_sym(levels, leaves, 0, 0, 1.0, &init_path, &mut ctx),
+            Tree::VectorLeaf { nodes, cat_masks, k, leaves } => {
+                // Проекция на класс 0; для всех классов используется `shap_values_vec`.
+                let mut proj = nodes.clone();
+                for n in &mut proj {
+                    if n.left == 0 {
+                        let li = n.val() as usize;
+                        *n = Node::leaf(leaves[li * k]);
+                    }
+                }
+                walk_std(&proj, cat_masks, 0, 1.0, &init_path, &mut ctx);
+            }
         }
         ctx.expected
     }
@@ -595,7 +636,8 @@ impl Model {
             self.base + self.trees.iter().map(|t| t.predict(row)).sum::<f32>()
         } else {
             let b0 = self.class_base.first().copied().unwrap_or(self.base);
-            b0 + self.trees.iter().step_by(self.n_classes).map(|t| t.predict(row)).sum::<f32>()
+            let step = self.tree_stride();
+            b0 + self.trees.iter().step_by(step).map(|t| t.predict(row)).sum::<f32>()
         }
     }
 
@@ -616,7 +658,11 @@ impl Model {
             vec![0.0f32; self.n_classes]
         };
         for (idx, t) in self.trees.iter().enumerate() {
-            logits[idx % self.n_classes] += t.predict(row);
+            if matches!(t, Tree::VectorLeaf { .. }) {
+                t.predict_vec(row, &mut logits);
+            } else {
+                logits[idx % self.n_classes] += t.predict(row);
+            }
         }
         let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let mut probs64 = vec![0.0f64; self.n_classes];
@@ -639,7 +685,7 @@ impl Model {
             self.class_base.first().copied().unwrap_or(self.base)
         };
         let mut out = vec![base_v; n];
-        let step = self.n_classes.max(1);
+        let step = self.tree_stride();
         let all_std = self
             .trees
             .iter()
@@ -727,7 +773,8 @@ impl Model {
         }
         let nc = self.n_classes;
         let mut out = vec![0.0f32; n * nc];
-        let all_std = self.trees.iter().all(|t| matches!(t, Tree::Standard { .. }));
+        let is_vec_leaf = self.trees.first().is_some_and(|t| matches!(t, Tree::VectorLeaf { .. }));
+        let all_std = self.trees.iter().all(|t| matches!(t, Tree::Standard { .. } | Tree::VectorLeaf { .. }));
         #[cfg(target_arch = "x86_64")]
         let use_avx2 = all_std && is_x86_feature_detected!("avx2");
         #[cfg(not(target_arch = "x86_64"))]
@@ -746,32 +793,69 @@ impl Model {
                 let rows_in_blk = oc.len() / nc;
                 let n8 = rows_in_blk / 8;
                 let rem_off = n8 * 8;
-                for (idx, t) in self.trees.iter().enumerate() {
-                    let c = idx % nc;
-                    if use_avx2 {
-                        #[cfg(target_arch = "x86_64")]
-                        if let Tree::Standard { nodes, cat_masks } = t {
-                            for g in 0..n8 {
-                                // SAFETY: `use_avx2` проверен выше, `xc` вмещает `8 * d`.
-                                let p = unsafe { predict_8_avx2(nodes, cat_masks, &xc[g * 8 * d..(g + 1) * 8 * d], d) };
-                                for (j, &pj) in p.iter().enumerate() {
-                                    oc[(g * 8 + j) * nc + c] += pj;
+                if is_vec_leaf {
+                    for t in &self.trees {
+                        if let Tree::VectorLeaf { nodes, cat_masks, k, leaves } = t {
+                            if use_avx2 {
+                                #[cfg(target_arch = "x86_64")]
+                                for g in 0..n8 {
+                                    // SAFETY: `use_avx2` проверен выше, `xc` вмещает `8 * d`.
+                                    let p = unsafe { predict_8_avx2(nodes, cat_masks, &xc[g * 8 * d..(g + 1) * 8 * d], d) };
+                                    for (j, &pj) in p.iter().enumerate() {
+                                        let li = pj as usize;
+                                        let dst = &mut oc[(g * 8 + j) * nc..(g * 8 + j + 1) * nc];
+                                        let src = &leaves[li * k..(li + 1) * k];
+                                        for (dv, &sv) in dst.iter_mut().zip(src) {
+                                            *dv += sv;
+                                        }
+                                    }
+                                }
+                            } else {
+                                for g in 0..n8 {
+                                    let p = predict_8_scalar(nodes, cat_masks, &xc[g * 8 * d..(g + 1) * 8 * d], d);
+                                    for (j, &pj) in p.iter().enumerate() {
+                                        let li = pj as usize;
+                                        let dst = &mut oc[(g * 8 + j) * nc..(g * 8 + j + 1) * nc];
+                                        let src = &leaves[li * k..(li + 1) * k];
+                                        for (dv, &sv) in dst.iter_mut().zip(src) {
+                                            *dv += sv;
+                                        }
+                                    }
                                 }
                             }
-                            for k in rem_off..rows_in_blk {
-                                oc[k * nc + c] += t.predict(&xc[k * d..(k + 1) * d]);
+                            for r in rem_off..rows_in_blk {
+                                t.predict_vec(&xc[r * d..(r + 1) * d], &mut oc[r * nc..(r + 1) * nc]);
                             }
-                            continue;
                         }
                     }
-                    for g in 0..n8 {
-                        let p = t.predict_8(&xc[g * 8 * d..(g + 1) * 8 * d], d);
-                        for (j, &pj) in p.iter().enumerate() {
-                            oc[(g * 8 + j) * nc + c] += pj;
+                } else {
+                    for (idx, t) in self.trees.iter().enumerate() {
+                        let c = idx % nc;
+                        if use_avx2 {
+                            #[cfg(target_arch = "x86_64")]
+                            if let Tree::Standard { nodes, cat_masks } = t {
+                                for g in 0..n8 {
+                                    // SAFETY: `use_avx2` проверен выше, `xc` вмещает `8 * d`.
+                                    let p = unsafe { predict_8_avx2(nodes, cat_masks, &xc[g * 8 * d..(g + 1) * 8 * d], d) };
+                                    for (j, &pj) in p.iter().enumerate() {
+                                        oc[(g * 8 + j) * nc + c] += pj;
+                                    }
+                                }
+                                for k in rem_off..rows_in_blk {
+                                    oc[k * nc + c] += t.predict(&xc[k * d..(k + 1) * d]);
+                                }
+                                continue;
+                            }
                         }
-                    }
-                    for k in rem_off..rows_in_blk {
-                        oc[k * nc + c] += t.predict(&xc[k * d..(k + 1) * d]);
+                        for g in 0..n8 {
+                            let p = t.predict_8(&xc[g * 8 * d..(g + 1) * 8 * d], d);
+                            for (j, &pj) in p.iter().enumerate() {
+                                oc[(g * 8 + j) * nc + c] += pj;
+                            }
+                        }
+                        for k in rem_off..rows_in_blk {
+                            oc[k * nc + c] += t.predict(&xc[k * d..(k + 1) * d]);
+                        }
                     }
                 }
                 for k in 0..rows_in_blk {
@@ -909,14 +993,22 @@ impl Model {
         self.n_classes
     }
 
+    fn tree_stride(&self) -> usize {
+        if self.n_classes <= 1 || self.trees.first().is_some_and(|t| matches!(t, Tree::VectorLeaf { .. })) {
+            1
+        } else {
+            self.n_classes
+        }
+    }
+
     pub fn n_trees(&self) -> usize {
-        if self.n_classes <= 1 { self.trees.len() } else { self.trees.len() / self.n_classes }
+        self.trees.len() / self.tree_stride()
     }
 
     /// Та же модель из первых `k` деревьев: число деревьев можно подобрать после одного обучения.
     pub fn truncated(&self, k: usize) -> Model {
         let mut m = self.clone();
-        m.trees.truncate(k * self.n_classes.max(1));
+        m.trees.truncate(k * self.tree_stride());
         m
     }
 
@@ -927,6 +1019,155 @@ impl Model {
             self.feature_names.iter().zip(&self.gain).map(|(n, g)| (n.clone(), g / total)).collect();
         v.sort_by(|a, b| b.1.total_cmp(&a.1));
         v
+    }
+
+    /// Экспортирует модель в JSON-формат XGBoost (`version: [2, 0, 0]`) для совместимости с внешними инструментами.
+    pub fn export_xgboost_json(&self) -> String {
+        fn json_str(s: &str) -> String {
+            let mut out = String::with_capacity(s.len() + 2);
+            out.push('"');
+            for ch in s.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+            out
+        }
+        fn fmt_arr<T: std::fmt::Display>(vals: &[T]) -> String {
+            let mut out = String::from("[");
+            for (i, v) in vals.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write!(out, "{v}").unwrap();
+            }
+            out.push(']');
+            out
+        }
+        let obj_name = match self.objective {
+            Objective::Logistic => "binary:logistic",
+            Objective::Regression => "reg:squarederror",
+            Objective::Huber => "reg:pseudohubererror",
+            Objective::Quantile => "reg:quantileerror",
+            Objective::LambdaRank => "rank:ndcg",
+            Objective::Multiclass => "multi:softprob",
+        };
+        let num_class = if self.objective == Objective::Multiclass { self.n_classes } else { 0 };
+        let base_score = if self.objective == Objective::Logistic { sigmoid(self.base) } else { self.base };
+        let fnames: Vec<String> = self.feature_names.iter().map(|n| json_str(n)).collect();
+        let mut tree_jsons = Vec::with_capacity(self.trees.len());
+        let mut tree_info = Vec::with_capacity(self.trees.len());
+        for (ti, tree) in self.trees.iter().enumerate() {
+            tree_info.push(if self.n_classes > 1 { ti % self.n_classes } else { 0 });
+            type XgbTreeArrays = (Vec<i32>, Vec<i32>, Vec<usize>, Vec<f32>, Vec<u8>, Vec<f32>);
+            let (lefts, rights, splits, conds, defs, weights): XgbTreeArrays = match tree {
+                Tree::Standard { nodes, .. } => {
+                    let mut l = Vec::with_capacity(nodes.len());
+                    let mut r = Vec::with_capacity(nodes.len());
+                    let mut sp = Vec::with_capacity(nodes.len());
+                    let mut co = Vec::with_capacity(nodes.len());
+                    let mut df = Vec::with_capacity(nodes.len());
+                    let mut bw = Vec::with_capacity(nodes.len());
+                    for n in nodes {
+                        if n.left == 0 {
+                            l.push(-1);
+                            r.push(-1);
+                            sp.push(0);
+                            co.push(n.val());
+                            df.push(0);
+                            bw.push(n.val());
+                        } else {
+                            l.push(n.left as i32);
+                            r.push(n.right as i32);
+                            sp.push(n.feature_idx());
+                            co.push(if n.is_cat() { 0.0 } else { n.val() });
+                            df.push(u8::from(n.default_left()));
+                            bw.push(0.0);
+                        }
+                    }
+                    (l, r, sp, co, df, bw)
+                }
+                Tree::Symmetric { levels, leaves } => {
+                    let d = levels.len();
+                    let n_internal = (1usize << d) - 1;
+                    let total = n_internal + leaves.len();
+                    let mut l = vec![-1i32; total];
+                    let mut r = vec![-1i32; total];
+                    let mut sp = vec![0usize; total];
+                    let mut co = vec![0.0f32; total];
+                    let mut df = vec![0u8; total];
+                    let mut bw = vec![0.0f32; total];
+                    for (lvl, lv) in levels.iter().enumerate() {
+                        let start = (1usize << lvl) - 1;
+                        let count = 1usize << lvl;
+                        for j in 0..count {
+                            let id = start + j;
+                            l[id] = (2 * id + 1) as i32;
+                            r[id] = (2 * id + 2) as i32;
+                            sp[id] = lv.feature;
+                            co[id] = if lv.cat_mask != 0 { 0.0 } else { lv.threshold };
+                            df[id] = u8::from(lv.default_left);
+                        }
+                    }
+                    for (j, &v) in leaves.iter().enumerate() {
+                        co[n_internal + j] = v;
+                        bw[n_internal + j] = v;
+                    }
+                    (l, r, sp, co, df, bw)
+                }
+                Tree::VectorLeaf { nodes, k, leaves, .. } => {
+                    // Берём проекцию на класс 0 (как и в `Model::predict`); полные векторные веса доступны в `save()`.
+                    let mut l = Vec::with_capacity(nodes.len());
+                    let mut r = Vec::with_capacity(nodes.len());
+                    let mut sp = Vec::with_capacity(nodes.len());
+                    let mut co = Vec::with_capacity(nodes.len());
+                    let mut df = Vec::with_capacity(nodes.len());
+                    let mut bw = Vec::with_capacity(nodes.len());
+                    for n in nodes {
+                        if n.left == 0 {
+                            let v = leaves[(n.val() as usize) * k];
+                            l.push(-1);
+                            r.push(-1);
+                            sp.push(0);
+                            co.push(v);
+                            df.push(0);
+                            bw.push(v);
+                        } else {
+                            l.push(n.left as i32);
+                            r.push(n.right as i32);
+                            sp.push(n.feature_idx());
+                            co.push(if n.is_cat() { 0.0 } else { n.val() });
+                            df.push(u8::from(n.default_left()));
+                            bw.push(0.0);
+                        }
+                    }
+                    (l, r, sp, co, df, bw)
+                }
+            };
+            tree_jsons.push(format!(
+                "{{\"id\":{ti},\"tree_param\":{{\"num_nodes\":\"{}\"}},\"left_children\":{},\"right_children\":{},\"split_indices\":{},\"split_conditions\":{},\"default_left\":{},\"base_weights\":{}}}",
+                lefts.len(),
+                fmt_arr(&lefts),
+                fmt_arr(&rights),
+                fmt_arr(&splits),
+                fmt_arr(&conds),
+                fmt_arr(&defs),
+                fmt_arr(&weights),
+            ));
+        }
+        format!(
+            "{{\"version\":[2,0,0],\"learner\":{{\"feature_names\":[{}],\"learner_model_param\":{{\"base_score\":\"{base_score}\",\"num_class\":\"{num_class}\",\"num_feature\":\"{}\"}},\"objective\":{{\"name\":\"{obj_name}\"}},\"gradient_booster\":{{\"name\":\"gbtree\",\"model\":{{\"tree_info\":{},\"trees\":[{}]}}}}}}}}",
+            fnames.join(","),
+            self.feature_names.len(),
+            fmt_arr(&tree_info),
+            tree_jsons.join(","),
+        )
     }
 
     pub fn save(&self) -> String {
@@ -949,23 +1190,30 @@ impl Model {
         if !self.class_base.is_empty() {
             writeln!(s, "class_base {}", self.class_base.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ")).unwrap();
         }
+        let fmt_std = |nodes: &[Node], cat_masks: &[u128]| -> String {
+            nodes
+                .iter()
+                .map(|&n| {
+                    if n.is_leaf() {
+                        format!("L{}", n.val())
+                    } else if n.is_cat() {
+                        let mask = cat_masks[n.cat_idx()];
+                        format!("C{},{mask},{},{},{}", n.feature_idx(), n.left, n.right, n.default_left() as u8)
+                    } else {
+                        format!("S{},{},{},{},{}", n.feature_idx(), n.val(), n.left, n.right, n.default_left() as u8)
+                    }
+                })
+                .collect::<Vec<String>>()
+                .join(" ")
+        };
         for t in &self.trees {
             match t {
                 Tree::Standard { nodes, cat_masks } => {
-                    let parts: Vec<String> = nodes
-                        .iter()
-                        .map(|&n| {
-                            if n.is_leaf() {
-                                format!("L{}", n.val())
-                            } else if n.is_cat() {
-                                let mask = cat_masks[n.cat_idx()];
-                                format!("C{},{mask},{},{},{}", n.feature_idx(), n.left, n.right, n.default_left() as u8)
-                            } else {
-                                format!("S{},{},{},{},{}", n.feature_idx(), n.val(), n.left, n.right, n.default_left() as u8)
-                            }
-                        })
-                        .collect();
-                    writeln!(s, "tree {}", parts.join(" ")).unwrap();
+                    writeln!(s, "tree {}", fmt_std(nodes, cat_masks)).unwrap();
+                }
+                Tree::VectorLeaf { nodes, cat_masks, k, leaves } => {
+                    let lfs: Vec<String> = leaves.iter().map(|v| v.to_string()).collect();
+                    writeln!(s, "vtree {k} {} | {}", fmt_std(nodes, cat_masks), lfs.join(" ")).unwrap();
                 }
                 Tree::Symmetric { levels, leaves } => {
                     let lvs: Vec<String> = levels
@@ -1057,6 +1305,36 @@ impl Model {
                 trees.push(Tree::Symmetric { levels, leaves });
                 continue;
             }
+            if let Some(body) = l.strip_prefix("vtree ") {
+                let (nodes_part, lfs_str) = body.split_once(" | ").ok_or_else(|| bad(l))?;
+                let (k_str, nodes_str) = nodes_part.split_once(' ').ok_or_else(|| bad(l))?;
+                let k: usize = k_str.parse().map_err(|_| bad(l))?;
+                let mut nodes = Vec::new();
+                let mut cat_masks = Vec::new();
+                for tok in nodes_str.split_whitespace() {
+                    nodes.push(if let Some(v) = tok.strip_prefix('L') {
+                        Node::leaf(v.parse().map_err(|_| bad(l))?)
+                    } else if let Some(rest) = tok.strip_prefix('C') {
+                        let p: Vec<&str> = rest.split(',').collect();
+                        if p.len() != 5 {
+                            return Err(bad(l));
+                        }
+                        let mask: u128 = p[1].parse().map_err(|_| bad(l))?;
+                        let ci = cat_masks.len();
+                        cat_masks.push(mask);
+                        Node::split(p[0].parse().map_err(|_| bad(l))?, 0.0, Some(ci), p[2].parse().map_err(|_| bad(l))?, p[3].parse().map_err(|_| bad(l))?, p[4] != "0")
+                    } else {
+                        let p: Vec<&str> = tok.strip_prefix('S').ok_or_else(|| bad(l))?.split(',').collect();
+                        if p.len() != 4 && p.len() != 5 {
+                            return Err(bad(l));
+                        }
+                        Node::split(p[0].parse().map_err(|_| bad(l))?, p[1].parse().map_err(|_| bad(l))?, None, p[2].parse().map_err(|_| bad(l))?, p[3].parse().map_err(|_| bad(l))?, p.get(4).is_none_or(|&v| v != "0"))
+                    });
+                }
+                let leaves: Vec<f32> = lfs_str.split_whitespace().map(|v| v.parse().map_err(|_| bad(l))).collect::<Result<_, _>>()?;
+                trees.push(Tree::VectorLeaf { nodes, cat_masks, k, leaves });
+                continue;
+            }
             let body = l.strip_prefix("tree ").ok_or_else(|| bad(l))?;
             let mut nodes = Vec::new();
             let mut cat_masks = Vec::new();
@@ -1103,6 +1381,7 @@ impl Model {
         if gain.len() != n_features {
             return Err("gain length does not match features".into());
         }
+        let has_vec_leaf = trees.first().is_some_and(|t| matches!(t, Tree::VectorLeaf { .. }));
         if objective == Objective::Multiclass {
             if n_classes < 2 {
                 return Err("multiclass model requires classes >= 2".into());
@@ -1110,7 +1389,7 @@ impl Model {
             if class_base.len() != n_classes {
                 return Err("class_base length does not match classes".into());
             }
-            if !trees.len().is_multiple_of(n_classes) {
+            if !has_vec_leaf && !trees.len().is_multiple_of(n_classes) {
                 return Err("multiclass tree count must be a multiple of classes".into());
             }
         }
@@ -1124,7 +1403,21 @@ impl Model {
                         return Err("symmetric tree feature index out of bounds".into());
                     }
                 }
-                Tree::Standard { nodes, cat_masks } => {
+                Tree::Standard { nodes, cat_masks } | Tree::VectorLeaf { nodes, cat_masks, .. } => {
+                    if let Tree::VectorLeaf { k, leaves, .. } = tree {
+                        if *k == 0 || *k != n_classes || !leaves.len().is_multiple_of(*k) {
+                            return Err("invalid vector_leaf dimensions".into());
+                        }
+                        let n_leaves = leaves.len() / *k;
+                        for n in nodes {
+                            if n.left == 0 {
+                                let v = n.val();
+                                if !v.is_finite() || v < 0.0 || v.fract() != 0.0 || (v as usize) >= n_leaves {
+                                    return Err("vector_leaf index out of bounds".into());
+                                }
+                            }
+                        }
+                    }
                     if nodes.is_empty() {
                         return Err("empty standard tree".into());
                     }
@@ -1249,7 +1542,7 @@ impl ThreadPool {
                         }
                         seen_gen = st.gen;
                         if wid < st.used { st.job } else { None }
-                    };
+            };
                     if let Some(f) = func {
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(wid)));
                         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1748,7 +2041,7 @@ fn train_inner(
                             cat_bin(x_slice[k], cats_ref[f])
                         } else {
                             bin_of(&edges_ref[f], x_slice[k])
-                        };
+            };
                     }
                 });
             }
@@ -1915,6 +2208,14 @@ fn train_inner(
     let mut probs_buf = if objective == Objective::Multiclass { vec![0.0f32; n * n_classes] } else { Vec::new() };
     let mut class_pred = if objective == Objective::Multiclass { vec![0.0f32; n] } else { Vec::new() };
 
+    let mut gh_k = if objective == Objective::Multiclass && params.vector_leaf {
+        vec![vec![(0.0f32, 0.0f32); n]; n_classes]
+    } else {
+        Vec::new()
+    };
+    let use_vec_leaf = objective == Objective::Multiclass && params.vector_leaf;
+    let tree_stride = if use_vec_leaf { 1 } else { n_classes };
+
     for iter_idx in 0..params.trees {
         let mut features: Vec<bool> = (0..d).map(|_| params.colsample >= 1.0 || rng.next() < params.colsample).collect();
         if !features.contains(&true) {
@@ -1964,6 +2265,73 @@ fn train_inner(
                 softmax_chunk(&pred, &mut probs_buf);
             }
             let k_factor = (n_classes - 1) as f32 / n_classes as f32;
+            if use_vec_leaf {
+                if n >= 16384 {
+                    let t = threads();
+                    let chunk = n.div_ceil(t);
+                    #[derive(Clone, Copy)]
+                    struct GhKPtr(*mut (f32, f32));
+                    // SAFETY: каждый поток пишет в свой диапазон `r0..r0+len` каждого `gh_k[c]`.
+                    unsafe impl Send for GhKPtr {}
+                    // SAFETY: каждый поток пишет в свой диапазон `r0..r0+len` каждого `gh_k[c]`.
+                    unsafe impl Sync for GhKPtr {}
+                    let ptrs: Vec<GhKPtr> = gh_k.iter_mut().map(|v| GhKPtr(v.as_mut_ptr())).collect();
+                    let used = n.div_ceil(chunk);
+                    pool.run(used, &|wid| {
+                        let r0 = wid * chunk;
+                        let len = (n - r0).min(chunk);
+                        for (c, ptr) in ptrs.iter().enumerate() {
+                            // SAFETY: непересекающиеся диапазоны `r0..r0+len` для каждого потока.
+                            let dst = unsafe { std::slice::from_raw_parts_mut(ptr.0.add(r0), len) };
+                            for (k_i, slot) in dst.iter_mut().enumerate().take(len) {
+                                let i = r0 + k_i;
+                                let pr = probs_buf[i * n_classes + c];
+                                let target = if (data.y[i] as usize) == c { 1.0 } else { 0.0 };
+                                let w = if has_weights { options.weights[i] } else { 1.0 };
+                                *slot = ((pr - target) * w, (2.0 * pr * (1.0 - pr) * k_factor).max(1e-6) * w);
+                            }
+                        }
+                    });
+                } else {
+                    for c in 0..n_classes {
+                        for i in 0..n {
+                            let p = probs_buf[i * n_classes + c];
+                            let target = if (data.y[i] as usize) == c { 1.0 } else { 0.0 };
+                            let w = if has_weights { options.weights[i] } else { 1.0 };
+                            gh_k[c][i] = ((p - target) * w, (2.0 * p * (1.0 - p) * k_factor).max(1e-6) * w);
+                        }
+                    }
+                }
+                rows.clear();
+                if params.subsample < 1.0 {
+                    for &(a, b) in &units {
+                        let take = rng.next() < params.subsample;
+                        in_sample[a..b].fill(take);
+                        if take {
+                            rows.extend(a as u32..b as u32);
+                        }
+                    }
+                } else {
+                    rows.extend(0..n as u32);
+                }
+                let ctx = TreeCtx {
+                    pool: &pool,
+                    hscratch: &hscratch,
+                    c: &cols,
+                    gh: &gh,
+                    p: params,
+                    features: &features,
+                    monotone: options.monotone_constraints,
+                    tree_seed: params.seed ^ ((trees.len() as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                };
+                let tree = grow_vector_leaf(&ctx, &gh_k, &mut rows, &mut spare, &mut gain_by_feature, &mut pred);
+                if params.subsample < 1.0 {
+                    for i in (0..n).filter(|&i| !in_sample[i]) {
+                        tree.predict_vec(data.row(i), &mut pred[i * n_classes..(i + 1) * n_classes]);
+                    }
+                }
+                trees.push(tree);
+            } else {
             for c in 0..n_classes {
                 if n >= 16384 {
                     let t = threads();
@@ -2023,7 +2391,7 @@ fn train_inner(
                     features: &features,
                     monotone: options.monotone_constraints,
                     tree_seed: params.seed ^ ((trees.len() as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
-                };
+            };
                 let tree = grow_tree(&ctx, &mut rows, &mut spare, &mut gain_by_feature, &mut class_pred);
                 if params.subsample < 1.0 {
                     for i in (0..n).filter(|&i| !in_sample[i]) {
@@ -2034,6 +2402,7 @@ fn train_inner(
                     pred[i * n_classes + c] = class_pred[i];
                 }
                 trees.push(tree);
+            }
             }
         } else {
             match objective {
@@ -2136,7 +2505,7 @@ fn train_inner(
                             if exp > target { lo = mid; } else { hi = mid; }
                         }
                         hi.max(1e-12)
-                    };
+            };
                     for (u, &(a, b)) in units.iter().enumerate() {
                         let s = unit_scores[u];
                         if s >= tau {
@@ -2207,11 +2576,18 @@ fn train_inner(
         }
 
         if let (Some(vdata), Some(vp)) = (val, val_pred.as_mut()) {
-            let start_t = iter_idx * n_classes;
-            for c in 0..n_classes {
-                let t = &trees[start_t + c];
+            let start_t = iter_idx * tree_stride;
+            if use_vec_leaf {
+                let t = &trees[start_t];
                 for i in 0..vdata.n() {
-                    vp[i * n_classes + c] += t.predict(vdata.row(i));
+                    t.predict_vec(vdata.row(i), &mut vp[i * n_classes..(i + 1) * n_classes]);
+                }
+            } else {
+                for c in 0..n_classes {
+                    let t = &trees[start_t + c];
+                    for i in 0..vdata.n() {
+                        vp[i * n_classes + c] += t.predict(vdata.row(i));
+                    }
                 }
             }
             let loss = eval_loss(objective, vdata, vp, n_classes, params.huber_delta, params.quantile);
@@ -2223,7 +2599,7 @@ fn train_inner(
             } else {
                 stale += 1;
                 if stale >= patience {
-                    trees.truncate(best_iters.max(1) * n_classes);
+                    trees.truncate(best_iters.max(1) * tree_stride);
                     if best_iters > 0 {
                         gain_by_feature.copy_from_slice(&best_gain);
                     }
@@ -2232,8 +2608,8 @@ fn train_inner(
             }
         }
     }
-    if val.is_some() && best_iters > 0 && trees.len() > best_iters * n_classes {
-        trees.truncate(best_iters * n_classes);
+    if val.is_some() && best_iters > 0 && trees.len() > best_iters * tree_stride {
+        trees.truncate(best_iters * tree_stride);
         gain_by_feature.copy_from_slice(&best_gain);
     }
     let pool_cell = std::sync::OnceLock::new();
@@ -3416,7 +3792,7 @@ fn grow_single_pool(
                     add(pr_mut, &r_mut[a..b], v);
                     hscratch.put(hist);
                     continue;
-                };
+            };
                 gn_mut[f] += gain;
                 let col = &c.x_col[f * n..(f + 1) * n];
                 let nan_bin = c.orig_n_bins[f] - 1;
@@ -3431,7 +3807,7 @@ fn grow_single_pool(
                             ((cat_mask >> (cb as u32)) & 1) != 0
                         } else {
                             cb <= bin
-                        };
+            };
                         if go_left {
                             r_mut[a + m_i] = i;
                             m_i += 1;
@@ -3466,7 +3842,7 @@ fn grow_single_pool(
                     }
                     r_mut[a + m_i..b].copy_from_slice(&sp_mut[..r_off]);
                     m_i
-                };
+            };
                 let (gl, hl) = child_sums(ctx, &hist, (f, bin, cat_mask, default_left), gt, ht);
                 let (li, ri) = (nodes.len(), nodes.len() + 1);
                 let (wl_raw, vl) = leaf_smoothed_clamped(gl, hl, pw, bnd, p);
@@ -3483,7 +3859,7 @@ fn grow_single_pool(
                     Some(ci)
                 } else {
                     None
-                };
+            };
                 let threshold = if cat_mask != 0 { 0.0 } else { c.edges[f][bin] };
                 nodes[node] = Node::split(f, threshold, cat_idx, li, ri, default_left);
                 if last {
@@ -3878,6 +4254,228 @@ fn best_symmetric_split(
     best
 }
 
+#[allow(clippy::type_complexity)]
+fn grow_vector_leaf(
+    ctx: &TreeCtx<'_>,
+    gh_k: &[Vec<(f32, f32)>],
+    rows: &mut [u32],
+    spare: &mut Vec<u32>,
+    gain_by_feature: &mut [f64],
+    pred: &mut [f32],
+) -> Tree {
+    let (pool, hscratch, c, p) = (ctx.pool, ctx.hscratch, ctx.c, ctx.p);
+    let k = gh_k.len();
+    let (bins, n, len) = (c.bins, gh_k[0].len(), rows.len());
+    spare.resize(len, 0);
+    let mut nodes = vec![Node::leaf(0.0)];
+    let mut leaves: Vec<f32> = Vec::new();
+    let mut cat_masks: Vec<u128> = Vec::new();
+    let root_hists: Vec<Hist> = (0..k)
+        .map(|cls| histograms(pool, hscratch, c, &gh_k[cls], &[&rows[..]]).pop().expect("one job"))
+        .collect();
+    let mut frontier: Vec<(usize, usize, usize, Vec<Hist>)> = vec![(0, 0, len, root_hists)];
+
+    let mut emit_leaf = |node: usize, row_slice: &[u32], hists: Vec<Hist>, nodes: &mut [Node]| {
+        let leaf_idx = leaves.len() / k;
+        for h in &hists {
+            let (gt, ht) = totals(bins, h);
+            let (_, v) = leaf_smoothed_clamped(gt, ht, 0.0, (f64::NEG_INFINITY, f64::INFINITY), p);
+            leaves.push(v);
+        }
+        let lslice = &leaves[leaf_idx * k..(leaf_idx + 1) * k];
+        for &i in row_slice {
+            let dst = &mut pred[i as usize * k..(i as usize + 1) * k];
+            for (dv, &sv) in dst.iter_mut().zip(lslice) {
+                *dv += sv;
+            }
+        }
+        nodes[node] = Node::leaf(leaf_idx as f32);
+        for h in hists {
+            hscratch.put(h);
+        }
+    };
+
+    for level in 0..p.depth {
+        let last = level + 1 == p.depth;
+        let mut split = Vec::new();
+        for (node, a, b, hists) in frontier {
+            let cand = best_split_vec(ctx, &hists, node);
+            let Some((f, bin, cat_mask, default_left, gain)) = cand else {
+                emit_leaf(node, &rows[a..b], hists, &mut nodes);
+                continue;
+            };
+            gain_by_feature[f] += gain;
+            let col = &c.x_col[f * n..(f + 1) * n];
+            let nan_bin = c.orig_n_bins[f] - 1;
+            let m = a + partition_node(pool, &mut rows[a..b], spare, col, nan_bin, bin, cat_mask, default_left);
+            let (li, ri) = (nodes.len(), nodes.len() + 1);
+            nodes.push(Node::leaf(0.0));
+            nodes.push(Node::leaf(0.0));
+            let cat_idx = if cat_mask != 0 {
+                let ci = cat_masks.len();
+                cat_masks.push(cat_mask);
+                Some(ci)
+            } else {
+                None
+            };
+            let threshold = if cat_mask != 0 { 0.0 } else { c.edges[f][bin] };
+            nodes[node] = Node::split(f, threshold, cat_idx, li, ri, default_left);
+            if last {
+                let mut left_hists = Vec::with_capacity(k);
+                let mut right_hists = Vec::with_capacity(k);
+                let left_smaller = m - a <= b - m;
+                let small_rows = if left_smaller { &rows[a..m] } else { &rows[m..b] };
+                for (cls, mut ph) in hists.into_iter().enumerate() {
+                    let sh = histograms(pool, hscratch, c, &gh_k[cls], &[small_rows]).pop().expect("one job");
+                    sub_hist(&mut ph, &sh);
+                    if left_smaller {
+                        left_hists.push(sh);
+                        right_hists.push(ph);
+                    } else {
+                        left_hists.push(ph);
+                        right_hists.push(sh);
+                    }
+                }
+                emit_leaf(li, &rows[a..m], left_hists, &mut nodes);
+                emit_leaf(ri, &rows[m..b], right_hists, &mut nodes);
+                continue;
+            }
+            split.push((li, ri, a, m, b, hists, m - a <= b - m));
+        }
+        if split.is_empty() {
+            frontier = Vec::new();
+            break;
+        }
+        let small_refs: Vec<&[u32]> =
+            split.iter().map(|&(_, _, a, m, b, _, left)| if left { &rows[a..m] } else { &rows[m..b] }).collect();
+        let mut small_by_cls: Vec<Vec<Hist>> = (0..k)
+            .map(|cls| histograms(pool, hscratch, c, &gh_k[cls], &small_refs))
+            .collect();
+        frontier = Vec::with_capacity(split.len() * 2);
+        for (idx, (li, ri, a, m, b, mut hists, left)) in split.into_iter().enumerate() {
+            let mut hl = Vec::with_capacity(k);
+            let mut hr = Vec::with_capacity(k);
+            for cls in 0..k {
+                let sh = std::mem::take(&mut small_by_cls[cls][idx]);
+                sub_hist(&mut hists[cls], &sh);
+                if left {
+                    hl.push(sh);
+                } else {
+                    hr.push(sh);
+                }
+            }
+            if left {
+                hr = hists;
+            } else {
+                hl = hists;
+            }
+            frontier.push((li, a, m, hl));
+            frontier.push((ri, m, b, hr));
+        }
+    }
+    for (node, a, b, hists) in frontier {
+        emit_leaf(node, &rows[a..b], hists, &mut nodes);
+    }
+    Tree::VectorLeaf { nodes, cat_masks, k, leaves }
+}
+
+fn best_split_vec(ctx: &TreeCtx<'_>, hists: &[Hist], node_id: usize) -> SplitCand {
+    let (c, p) = (ctx.c, ctx.p);
+    let k = hists.len();
+    let (lambda, alpha, gamma) = (p.lambda as f64, p.alpha as f64, p.min_split_gain as f64);
+    let min_h = p.min_child_hessian as f64;
+    let nseed = ctx.tree_seed ^ ((node_id as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    let mut gt_k = Vec::with_capacity(k);
+    let mut ht_k = Vec::with_capacity(k);
+    let mut parent_sum = 0.0f64;
+    for h in hists {
+        let (gt, ht) = totals(c.bins, h);
+        let gs = soft_thresh(gt, alpha);
+        parent_sum += gs * gs / (ht + lambda);
+        gt_k.push(gt);
+        ht_k.push(ht);
+    }
+    let eval_range = |range: std::ops::Range<usize>| -> SplitCand {
+        let mut best: SplitCand = None;
+        let mut scores = [0.0f64; 64];
+        for f in range {
+            let nb = c.orig_n_bins[f];
+            if nb < 3 || !ctx.features[f] || !node_col_keep(nseed, f, p.colsample_bynode) {
+                continue;
+            }
+            if c.cat_counts[f] > 0 || c.efb.is_some_and(|e| e.feat_to_col[f].1.is_some()) {
+                continue;
+            }
+            let col_idx = c.efb.map_or(f, |e| e.feat_to_col[f].0);
+            let off = c.bins.offset[col_idx];
+            let m = nb - 2;
+            if m > 64 {
+                continue;
+            }
+            let any_nan = hists.iter().any(|h| h[off + nb - 1].1 > 0.0);
+            let dirs: &[bool] = if any_nan { &[true, false] } else { &[true] };
+            for &def_left in dirs {
+                scores[..m].fill(0.0);
+                let mut hl_tot = [0.0f64; 64];
+                let mut ht_tot = 0.0f64;
+                for cls in 0..k {
+                    let row = &hists[cls][off..off + nb];
+                    let (nan_g, nan_h) = if def_left { (row[nb - 1].0 as f64, row[nb - 1].1 as f64) } else { (0.0, 0.0) };
+                    let (gt, ht) = (gt_k[cls], ht_k[cls]);
+                    ht_tot += ht;
+                    let (mut gl_b, mut hl_b) = (0.0f64, 0.0f64);
+                    for bin in 0..m {
+                        gl_b += row[bin].0 as f64;
+                        hl_b += row[bin].1 as f64;
+                        let gl = gl_b + nan_g;
+                        let hl = hl_b + nan_h;
+                        let (gr, hr) = (gt - gl, ht - hl);
+                        let (gls, grs) = (soft_thresh(gl, alpha), soft_thresh(gr, alpha));
+                        scores[bin] += gls * gls / (hl + lambda) + grs * grs / (hr + lambda);
+                        hl_tot[bin] += hl;
+                    }
+                }
+                for bin in 0..m {
+                    let hl = hl_tot[bin];
+                    let hr = ht_tot - hl;
+                    if hl < min_h || hr < min_h {
+                        continue;
+                    }
+                    let gain = scores[bin] - parent_sum - gamma;
+                    if gain > 1e-9 && best.is_none_or(|(_, _, _, _, b)| gain > b) {
+                        best = Some((f, bin, 0, def_left, gain));
+                    }
+                }
+            }
+        }
+        best
+    };
+    if c.orig_d >= 16 {
+        let tn = threads().min(c.orig_d / 4).max(1);
+        if tn > 1 {
+            let chunk = c.orig_d.div_ceil(tn);
+            let slots: Vec<std::sync::Mutex<SplitCand>> = (0..tn).map(|_| std::sync::Mutex::new(None)).collect();
+            ctx.pool.run(tn, &|wid| {
+                let f0 = wid * chunk;
+                let f1 = (f0 + chunk).min(c.orig_d);
+                if f0 < f1 {
+                    *slots[wid].lock().unwrap() = eval_range(f0..f1);
+                }
+            });
+            let mut best: SplitCand = None;
+            for s in slots {
+                if let Some(cand) = s.into_inner().unwrap() {
+                    if best.is_none_or(|b| cand.4 > b.4 || (cand.4 == b.4 && cand.0 < b.0)) {
+                        best = Some(cand);
+                    }
+                }
+            }
+            return best;
+        }
+    }
+    eval_range(0..c.orig_d)
+}
+
 /// Σg и Σh узла — по корзинам первого признака (каждая строка лежит ровно в одной).
 fn totals(bins: &Bins, hist: &[(f32, f32)]) -> (f64, f64) {
     hist[..bins.n_bins[0]].iter().fold((0.0, 0.0), |(a, b), c| (a + c.0 as f64, b + c.1 as f64))
@@ -4087,7 +4685,7 @@ fn best_split_range(
                     let mapped = it.b_off + if ob > it.zero_bin { ob - 1 } else { ob };
                     let (g32, h32) = brow[mapped];
                     (g32 as f64, h32 as f64)
-                };
+            };
                 gl += bg;
                 hl += bh;
                 let (gr, hr) = (gt - gl, ht - hl);
@@ -4155,7 +4753,7 @@ fn best_split_range(
                     // SAFETY: `is_x86_feature_detected!("avx2")` проверен выше, `m <= 64`.
                     let (bin, score) = unsafe {
                         best_bin_avx2(&gl_arr, &hl_arr, m, gt as f32, ht as f32, ag, ah, lambda as f32, min_h as f32)
-                    };
+            };
                     let gain = score as f64 - parent - gamma;
                     if gain > 1e-9 && best.is_none_or(|(_, _, _, _, b)| gain > b) {
                         best = Some((f, bin, 0, def_left, gain));

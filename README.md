@@ -14,7 +14,7 @@ Extracted from [tinyllm](https://github.com/rozinanime-sketch/tinyllm) as a stan
   * `Objective::Quantile` (Pinball / quantile loss with configurable `Params::quantile`, default `0.5`)
   * `Objective::Multiclass` (Softmax with Friedman $(K-1)/K$ hessian and class-prior logits)
   * `Objective::LambdaRank` (group-wise Learning-to-Rank optimizing $\Delta\text{NDCG}$, with precomputed `IDCG`/discount tables)
-* **Tree growth modes:** level-wise (`depth`), **leaf-wise** (`max_leaves`), and **symmetric / oblivious trees** (`symmetric: true`).
+* **Tree growth modes:** level-wise (`depth`), **leaf-wise** (`max_leaves`), **symmetric / oblivious trees** (`symmetric: true`), and **multi-output vector leaves** (`vector_leaf: true` for `Objective::Multiclass`, building 1 tree per iteration instead of `n_classes`).
 * **Histogram binning + LightGBM-style subtraction + EFB:** builds compact `(f32, f32)` histograms (8B/bin, matching `Bin<f32>`, with `f64` split-gain accumulation) only for the smaller child node (`parent - smaller_child`) with pre-allocated scratch arena and Exclusive Feature Bundling (`EFB`), plus compact 16-byte tree nodes for cache-friendly AVX2 `predict_batch` (including mixed numeric + categorical trees).
 * **Missing value (`NaN`) & categorical features:** learns optimal `default_left` direction and optimal subset splits (`g / (h + λ)` ordering) per split.
 * **Sample weights, monotone constraints & regularization:** `TrainOptions { weights, categorical, monotone_constraints }`, L2 (`lambda`), L1 (`alpha` soft-thresholding), `min_split_gain` ($\gamma$), `min_child_hessian`, `subsample`, `colsample`, `colsample_bynode`, `path_smoothing`, **GOSS** (`goss_top`, `goss_other`), and **MVS** (`mvs: true`, `mvs_reg`, with `p >= 0.05` stability clamp).
@@ -22,7 +22,7 @@ Extracted from [tinyllm](https://github.com/rozinanime-sketch/tinyllm) as a stan
 * **Python bindings (`py/`):** optional `PyO3` / `maturin` package (`pip install ./py`) returning `numpy.ndarray` directly while keeping the core Rust crate 100% dependency-free.
 * **Early stopping:** `train_with_early_stopping` with validation dataset and `patience`.
 * **Deterministic multithreading:** `std::thread::scope` with fixed reduction order for bit-exact reproducibility by `seed` (or optional `--features rayon`).
-* **Human-readable serialization:** `Model::save()` / `Model::load()`.
+* **Human-readable serialization & XGBoost JSON export:** `Model::save()` / `Model::load()` and `Model::export_xgboost_json()` (`to_xgboost_json()` in Python).
 
 ## Benchmark vs LightGBM / XGBoost / CatBoost
 
