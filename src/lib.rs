@@ -1690,6 +1690,13 @@ fn bin_edges(values: &mut Vec<f32>, bins: usize) -> Vec<f32> {
     if values.len() <= 1 || values[0] == *values.last().unwrap() || bins <= 1 {
         return Vec::new();
     }
+    // Для непрерывных распределений точные порядковые квантили не теряют границы после dedup().
+    let mut edges: Vec<f32> = (1..bins).map(|i| values[i * values.len() / bins]).collect();
+    edges.dedup();
+    if edges.len() + 1 == bins {
+        return edges;
+    }
+    // При частых повторах/всплесках переходим на частотную нарезку по уникальным значениям.
     let mut distinct: Vec<(f32, usize)> = Vec::new();
     for &v in values.iter() {
         if let Some(last) = distinct.last_mut() {
@@ -4919,5 +4926,21 @@ mod tests {
             let sum = exp + phi.iter().sum::<f64>();
             assert!((sum - tree.predict(&row) as f64).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn bins_hybrid_handles_continuous_and_spike_distributions() {
+        // Непрерывное распределение: точные квантили дают ровно bins - 1 границ
+        let mut cont: Vec<f32> = (0..1000).map(|i| i as f32).collect();
+        let ce = bin_edges(&mut cont, 16);
+        assert_eq!(ce.len(), 15);
+        assert_eq!(ce[0], 62.0);
+
+        // Распределение со всплеском нулей (70% 0.0 + 30% непрерывного хвоста)
+        let mut spike = vec![0.0f32; 700];
+        spike.extend((1..=300).map(|i| i as f32));
+        let se = bin_edges(&mut spike, 16);
+        assert_eq!(se.len(), 15);
+        assert!(se[0] > 0.0 && se[0] < 2.0);
     }
 }
