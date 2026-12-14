@@ -53,10 +53,10 @@ Measured on the same machine with `RUSTFLAGS="-C target-cpu=native"` (`--release
 
 | Crate | External deps | Accuracy | Logloss | Train time | Predict (2,017 rows) |
 |---|---|---|---|---|---|
-| **`tl-boost`** (`0.1.0`) | **0 (`std` only)** | **96.73%** | 0.0897 | **0.480 s** | 1.65 ms |
-| `forust-ml` (`0.8.1`) | 6 (`rayon`, `serde`, …) | 96.43% | **0.0884** | 0.508 s | 7.33 ms |
-| `hessboost` (`0.4.9`) | 11 (`rayon`, `zstd`, …) | 96.33% | 0.0901 | 0.536 s | **0.96 ms** |
-| `nanogbm` (`0.7.0`) | 7 (`rayon`, `gxhash`, …) | 96.53% | 0.0924 | 1.067 s | 11.21 ms |
+| **`tl-boost`** (`0.1.0`) | **0 (`std` only)** | **96.73%** | 0.0897 | **0.427 s** | 1.60 ms |
+| `forust-ml` (`0.8.1`) | 6 (`rayon`, `serde`, …) | 96.43% | **0.0884** | 0.512 s | 7.83 ms |
+| `hessboost` (`0.4.9`) | 11 (`rayon`, `zstd`, …) | 96.33% | 0.0901 | 0.547 s | **0.95 ms** |
+| `nanogbm` (`0.7.0`) | 7 (`rayon`, `gxhash`, …) | 96.53% | 0.0924 | 1.098 s | 11.53 ms |
 | `gbt-quantile` (`0.2.0`, L2) | 4 (`rayon`, `serde`, …) | 96.38% | 0.1183 | 30.121 s | 13.90 ms |
 
 ### Reproducible Open-Dataset Benchmarks (`python py/bench_open.py`)
@@ -70,20 +70,20 @@ Measured under matched settings (`8 threads`, `max_bin = 64`, `lr = 0.1`, `lambd
 
 | Engine | 5-fold RMSE | Train time (5 folds) | Predict time (5 folds) |
 |---|---|---|---|
-| **`tl-boost`** | **0.4598 ± 0.0110** | 1.05 s | **15.4 ms** |
-| `LightGBM` | 0.4615 ± 0.0116 | **0.60 s** | 59.3 ms |
-| `XGBoost` | 0.4619 ± 0.0112 | 2.04 s | 18.7 ms |
+| **`tl-boost`** | **0.4598 ± 0.0110** | 1.05 s | **15.3 ms** |
+| `LightGBM` | 0.4615 ± 0.0116 | **0.59 s** | 58.4 ms |
+| `XGBoost` | 0.4619 ± 0.0112 | 2.04 s | 22.6 ms |
 
 **Covertype (100,000 train / 25,000 test, 54 features, 7 classes, `Multiclass`, 100 trees):**
 
 | Engine & growth settings | Accuracy | Logloss | Train time | Predict time |
 |---|---|---|---|---|
-| `LightGBM` (`num_leaves = 31`, `max_depth = -1`) | **85.24%** | **0.3703** | **1.12 s** | 123.8 ms |
-| **`tl-boost` (`max_leaves = 31`, `depth = 0`)** | 83.80% | 0.4005 | 3.64 s | 62.2 ms |
-| `LightGBM` (`num_leaves = 31`, `max_depth = 5`) | 81.19% | 0.4507 | **0.96 s** | 130.6 ms |
-| **`tl-boost` (`vector_leaf = true`, `depth = 5`)** | 79.39% | 0.4947 | 1.51 s | **11.5 ms** |
-| **`tl-boost` (`depth = 5`)** | 79.25% | 0.4854 | 2.02 s | 40.3 ms |
-| `XGBoost` (`max_depth = 5`) | 78.68% | 0.4970 | 2.07 s | 40.5 ms |
+| `LightGBM` (`num_leaves = 31`, `max_depth = -1`) | **85.24%** | **0.3703** | 1.33 s | 124.9 ms |
+| **`tl-boost` (`max_leaves = 31`, `depth = 0`)** | 83.67% | 0.4020 | 3.75 s | 61.7 ms |
+| `LightGBM` (`num_leaves = 31`, `max_depth = 5`) | 81.19% | 0.4507 | **0.97 s** | 127.3 ms |
+| **`tl-boost` (`vector_leaf = true`, `depth = 5`)** | 79.21% | 0.4952 | 1.64 s | **12.1 ms** |
+| **`tl-boost` (`depth = 5`)** | 79.46% | 0.4848 | 2.08 s | 41.1 ms |
+| `XGBoost` (`max_depth = 5`) | 78.68% | 0.4970 | 2.23 s | 35.9 ms |
 
 ## Quick Start
 

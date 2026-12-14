@@ -1562,11 +1562,21 @@ struct PoolState {
     panic_payload: Option<Box<dyn std::any::Any + Send>>,
 }
 
+#[cfg(not(feature = "rayon"))]
+struct PoolShared {
+    state: std::sync::Mutex<PoolState>,
+    cv_work: std::sync::Condvar,
+    cv_done: std::sync::Condvar,
+    gen_atomic: std::sync::atomic::AtomicUsize,
+    active_atomic: std::sync::atomic::AtomicUsize,
+    stop_atomic: std::sync::atomic::AtomicBool,
+}
+
 /// Постоянный пул потоков на время одного `train()` или `predict_batch()`, чтобы не создавать OS-потоки на каждом узле.
 #[cfg(not(feature = "rayon"))]
 struct ThreadPool {
     run_lock: std::sync::Mutex<()>,
-    shared: std::sync::Arc<(std::sync::Mutex<PoolState>, std::sync::Condvar, std::sync::Condvar)>,
+    shared: std::sync::Arc<PoolShared>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -1574,41 +1584,58 @@ struct ThreadPool {
 impl ThreadPool {
     fn new(n_threads: usize) -> Self {
         let state = PoolState { gen: 0, active: 0, used: 0, stop: false, job: None, panic_payload: None };
-        let shared = std::sync::Arc::new((
-            std::sync::Mutex::new(state),
-            std::sync::Condvar::new(),
-            std::sync::Condvar::new(),
-        ));
+        let shared = std::sync::Arc::new(PoolShared {
+            state: std::sync::Mutex::new(state),
+            cv_work: std::sync::Condvar::new(),
+            cv_done: std::sync::Condvar::new(),
+            gen_atomic: std::sync::atomic::AtomicUsize::new(0),
+            active_atomic: std::sync::atomic::AtomicUsize::new(0),
+            stop_atomic: std::sync::atomic::AtomicBool::new(false),
+        });
         let n_workers = n_threads.saturating_sub(1);
         let mut workers = Vec::with_capacity(n_workers);
         for wid in 1..=n_workers {
             let sh = std::sync::Arc::clone(&shared);
             workers.push(std::thread::spawn(move || {
-                let (lock, cv_work, cv_done) = &*sh;
+                use std::sync::atomic::Ordering;
                 let mut seen_gen = 0usize;
                 loop {
-                    let func = {
-                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while !st.stop && st.gen == seen_gen {
-                            st = cv_work.wait(st).unwrap_or_else(|e| e.into_inner());
+                    let mut spins = 0u32;
+                    while !sh.stop_atomic.load(Ordering::Acquire) && sh.gen_atomic.load(Ordering::Acquire) == seen_gen {
+                        if spins < 512 {
+                            std::hint::spin_loop();
+                            spins += 1;
+                            continue;
                         }
+                        let mut st = sh.state.lock().unwrap_or_else(|e| e.into_inner());
+                        while !st.stop && st.gen == seen_gen {
+                            st = sh.cv_work.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        break;
+                    }
+                    let func = {
+                        let st = sh.state.lock().unwrap_or_else(|e| e.into_inner());
                         if st.stop {
                             return;
                         }
+                        if st.gen == seen_gen {
+                            continue;
+                        }
                         seen_gen = st.gen;
                         if wid < st.used { st.job } else { None }
-            };
+                    };
                     if let Some(f) = func {
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(wid)));
-                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut st = sh.state.lock().unwrap_or_else(|e| e.into_inner());
                         if let Err(payload) = res {
                             if st.panic_payload.is_none() {
                                 st.panic_payload = Some(payload);
                             }
                         }
                         st.active -= 1;
+                        sh.active_atomic.store(st.active, Ordering::Release);
                         if st.active == 0 {
-                            cv_done.notify_one();
+                            sh.cv_done.notify_one();
                         }
                     }
                 }
@@ -1618,6 +1645,7 @@ impl ThreadPool {
     }
 
     fn run<F: Fn(usize) + Sync>(&self, n_threads: usize, f: &F) {
+        use std::sync::atomic::Ordering;
         let _run_guard = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
         let used = n_threads.min(self.workers.len() + 1).max(1);
         if used <= 1 {
@@ -1628,27 +1656,27 @@ impl ThreadPool {
         // SAFETY: `RunGuard` гарантирует ожидание завершения всех воркеров (`st.active == 0`) и сброс `st.job`
         // до выхода из `run` даже при панике в `f(0)` или в любом воркере.
         let static_f: &'static (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute(dyn_f) };
-        let (lock, cv_work, cv_done) = &*self.shared;
         {
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             st.job = Some(static_f);
             st.used = used;
             st.active = used - 1;
             st.panic_payload = None;
             st.gen += 1;
-            cv_work.notify_all();
+            self.shared.active_atomic.store(st.active, Ordering::Release);
+            self.shared.gen_atomic.store(st.gen, Ordering::Release);
+            self.shared.cv_work.notify_all();
         }
         struct RunGuard<'a> {
-            shared: &'a (std::sync::Mutex<PoolState>, std::sync::Condvar, std::sync::Condvar),
+            shared: &'a PoolShared,
             done: bool,
         }
         impl Drop for RunGuard<'_> {
             fn drop(&mut self) {
                 if !self.done {
-                    let (lock, _, cv_done) = self.shared;
-                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
                     while st.active > 0 {
-                        st = cv_done.wait(st).unwrap_or_else(|e| e.into_inner());
+                        st = self.shared.cv_done.wait(st).unwrap_or_else(|e| e.into_inner());
                     }
                     st.job = None;
                     st.panic_payload = None;
@@ -1657,10 +1685,15 @@ impl ThreadPool {
         }
         let mut guard = RunGuard { shared: &self.shared, done: false };
         f(0);
+        let mut spins = 0u32;
+        while self.shared.active_atomic.load(Ordering::Acquire) > 0 && spins < 512 {
+            std::hint::spin_loop();
+            spins += 1;
+        }
         let worker_panic = {
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             while st.active > 0 {
-                st = cv_done.wait(st).unwrap_or_else(|e| e.into_inner());
+                st = self.shared.cv_done.wait(st).unwrap_or_else(|e| e.into_inner());
             }
             st.job = None;
             st.panic_payload.take()
@@ -1675,11 +1708,11 @@ impl ThreadPool {
 #[cfg(not(feature = "rayon"))]
 impl Drop for ThreadPool {
     fn drop(&mut self) {
-        let (lock, cv_work, _) = &*self.shared;
         {
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             st.stop = true;
-            cv_work.notify_all();
+            self.shared.stop_atomic.store(true, std::sync::atomic::Ordering::Release);
+            self.shared.cv_work.notify_all();
         }
         for w in self.workers.drain(..) {
             let _ = w.join();
@@ -2053,7 +2086,7 @@ fn train_inner(
                         if is_cat(f) {
                             *dst = Some(Vec::new());
                         } else {
-                            let step = if n > 65_536 { (n / 32_768).max(1) } else { 1 };
+                            let step = if n > 131_072 { (n / 65_536).max(1) } else { 1 };
                             let mut col: Vec<f32> = (0..n).step_by(step).map(|i| data.x[i * d + f]).collect();
                             *dst = Some(bin_edges(&mut col, max_bins));
                         }
@@ -2068,7 +2101,7 @@ fn train_inner(
                 if is_cat(f) {
                     Vec::new()
                 } else {
-                    let step = if n > 65_536 { (n / 32_768).max(1) } else { 1 };
+                    let step = if n > 131_072 { (n / 65_536).max(1) } else { 1 };
                     bin_edges(&mut (0..n).step_by(step).map(|i| data.x[i * d + f]).collect(), max_bins)
                 }
             })
