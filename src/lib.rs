@@ -552,7 +552,62 @@ fn predict_8_scalar(nodes: &[Node], cat_masks: &[u128], xc: &[f32], d: usize) ->
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+unsafe fn predict_8_avx2_num(nodes: &[Node], xc: &[f32], d: usize) -> [f32; 8] {
+    use std::arch::x86_64::*;
+    let mut idx = [0usize; 8];
+    let base = xc.as_ptr();
+    loop {
+        let ns = [
+            *nodes.get_unchecked(idx[0]),
+            *nodes.get_unchecked(idx[1]),
+            *nodes.get_unchecked(idx[2]),
+            *nodes.get_unchecked(idx[3]),
+            *nodes.get_unchecked(idx[4]),
+            *nodes.get_unchecked(idx[5]),
+            *nodes.get_unchecked(idx[6]),
+            *nodes.get_unchecked(idx[7]),
+        ];
+        if (ns[0].left | ns[1].left | ns[2].left | ns[3].left | ns[4].left | ns[5].left | ns[6].left | ns[7].left) == 0 {
+            return [ns[0].val(), ns[1].val(), ns[2].val(), ns[3].val(), ns[4].val(), ns[5].val(), ns[6].val(), ns[7].val()];
+        }
+        let thrs = _mm256_set_ps(
+            ns[7].val(), ns[6].val(), ns[5].val(), ns[4].val(),
+            ns[3].val(), ns[2].val(), ns[1].val(), ns[0].val(),
+        );
+        let vs = _mm256_set_ps(
+            *base.add(7 * d + ns[7].feature_idx()),
+            *base.add(6 * d + ns[6].feature_idx()),
+            *base.add(5 * d + ns[5].feature_idx()),
+            *base.add(4 * d + ns[4].feature_idx()),
+            *base.add(3 * d + ns[3].feature_idx()),
+            *base.add(2 * d + ns[2].feature_idx()),
+            *base.add(d + ns[1].feature_idx()),
+            *base.add(ns[0].feature_idx()),
+        );
+        let le = _mm256_movemask_ps(_mm256_cmp_ps(vs, thrs, _CMP_LE_OQ)) as u32;
+        let nan = _mm256_movemask_ps(_mm256_cmp_ps(vs, vs, _CMP_UNORD_Q)) as u32;
+        let mut go_left = le;
+        if nan != 0 {
+            for (k, &n) in ns.iter().enumerate() {
+                if ((nan >> k) & 1) != 0 && n.default_left() {
+                    go_left |= 1 << k;
+                }
+            }
+        }
+        for (k, &n) in ns.iter().enumerate() {
+            if n.left != 0 {
+                idx[k] = if ((go_left >> k) & 1) != 0 { n.left } else { n.right } as usize;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
 unsafe fn predict_8_avx2(nodes: &[Node], cat_masks: &[u128], xc: &[f32], d: usize) -> [f32; 8] {
+    if cat_masks.is_empty() {
+        return predict_8_avx2_num(nodes, xc, d);
+    }
     use std::arch::x86_64::*;
     let mut idx = [0usize; 8];
     let base = xc.as_ptr();
@@ -4282,10 +4337,19 @@ fn grow_vector_leaf(
         .collect();
     let mut frontier: Vec<(usize, usize, usize, Vec<Hist>)> = vec![(0, 0, len, root_hists)];
 
-    let mut emit_leaf = |node: usize, row_slice: &[u32], hists: Vec<Hist>, nodes: &mut [Node]| {
+    #[allow(clippy::too_many_arguments)]
+    fn emit_vec_leaf(
+        node: usize,
+        row_slice: &[u32],
+        sums: impl Iterator<Item = (f64, f64)>,
+        k: usize,
+        p: &Params,
+        leaves: &mut Vec<f32>,
+        pred: &mut [f32],
+        nodes: &mut [Node],
+    ) {
         let leaf_idx = leaves.len() / k;
-        for h in &hists {
-            let (gt, ht) = totals(bins, h);
+        for (gt, ht) in sums {
             let (_, v) = leaf_smoothed_clamped(gt, ht, 0.0, (f64::NEG_INFINITY, f64::INFINITY), p);
             leaves.push(v);
         }
@@ -4297,10 +4361,7 @@ fn grow_vector_leaf(
             }
         }
         nodes[node] = Node::leaf(leaf_idx as f32);
-        for h in hists {
-            hscratch.put(h);
-        }
-    };
+    }
 
     for level in 0..p.depth {
         let last = level + 1 == p.depth;
@@ -4308,7 +4369,10 @@ fn grow_vector_leaf(
         for (node, a, b, hists) in frontier {
             let cand = best_split_vec(ctx, &hists, node);
             let Some((f, bin, cat_mask, default_left, gain)) = cand else {
-                emit_leaf(node, &rows[a..b], hists, &mut nodes);
+                emit_vec_leaf(node, &rows[a..b], hists.iter().map(|h| totals(bins, h)), k, p, &mut leaves, pred, &mut nodes);
+                for h in hists {
+                    hscratch.put(h);
+                }
                 continue;
             };
             gain_by_feature[f] += gain;
@@ -4328,23 +4392,21 @@ fn grow_vector_leaf(
             let threshold = if cat_mask != 0 { 0.0 } else { c.edges[f][bin] };
             nodes[node] = Node::split(f, threshold, cat_idx, li, ri, default_left);
             if last {
-                let mut left_hists = Vec::with_capacity(k);
-                let mut right_hists = Vec::with_capacity(k);
-                let left_smaller = m - a <= b - m;
-                let small_rows = if left_smaller { &rows[a..m] } else { &rows[m..b] };
-                for (cls, mut ph) in hists.into_iter().enumerate() {
-                    let sh = histograms(pool, hscratch, c, &gh_k[cls], &[small_rows]).pop().expect("one job");
-                    sub_hist(&mut ph, &sh);
-                    if left_smaller {
-                        left_hists.push(sh);
-                        right_hists.push(ph);
-                    } else {
-                        left_hists.push(ph);
-                        right_hists.push(sh);
-                    }
+                for &(cnode, ca, cb) in &[(li, a, m), (ri, m, b)] {
+                    let sums = (0..k).map(|cls| {
+                        let (mut gs, mut hs) = (0.0f64, 0.0f64);
+                        for &i in &rows[ca..cb] {
+                            let (g, h) = gh_k[cls][i as usize];
+                            gs += g as f64;
+                            hs += h as f64;
+                        }
+                        (gs, hs)
+                    });
+                    emit_vec_leaf(cnode, &rows[ca..cb], sums, k, p, &mut leaves, pred, &mut nodes);
                 }
-                emit_leaf(li, &rows[a..m], left_hists, &mut nodes);
-                emit_leaf(ri, &rows[m..b], right_hists, &mut nodes);
+                for h in hists {
+                    hscratch.put(h);
+                }
                 continue;
             }
             split.push((li, ri, a, m, b, hists, m - a <= b - m));
@@ -4381,7 +4443,10 @@ fn grow_vector_leaf(
         }
     }
     for (node, a, b, hists) in frontier {
-        emit_leaf(node, &rows[a..b], hists, &mut nodes);
+        emit_vec_leaf(node, &rows[a..b], hists.iter().map(|h| totals(bins, h)), k, p, &mut leaves, pred, &mut nodes);
+        for h in hists {
+            hscratch.put(h);
+        }
     }
     Tree::VectorLeaf { nodes, cat_masks, k, leaves }
 }
@@ -4404,7 +4469,9 @@ fn best_split_vec(ctx: &TreeCtx<'_>, hists: &[Hist], node_id: usize) -> SplitCan
     }
     let eval_range = |range: std::ops::Range<usize>| -> SplitCand {
         let mut best: SplitCand = None;
-        let mut scores = [0.0f64; 64];
+        let mut scores = [0.0f32; 64];
+        let mut hl_tot = [0.0f32; 64];
+        let (lam32, alpha32, min_h32) = (lambda as f32, alpha as f32, min_h as f32);
         for f in range {
             let nb = c.orig_n_bins[f];
             if nb < 3 || !ctx.features[f] || !node_col_keep(nseed, f, p.colsample_bynode) {
@@ -4423,32 +4490,40 @@ fn best_split_vec(ctx: &TreeCtx<'_>, hists: &[Hist], node_id: usize) -> SplitCan
             let dirs: &[bool] = if any_nan { &[true, false] } else { &[true] };
             for &def_left in dirs {
                 scores[..m].fill(0.0);
-                let mut hl_tot = [0.0f64; 64];
-                let mut ht_tot = 0.0f64;
+                hl_tot[..m].fill(0.0);
+                let mut ht_tot = 0.0f32;
                 for cls in 0..k {
                     let row = &hists[cls][off..off + nb];
-                    let (nan_g, nan_h) = if def_left { (row[nb - 1].0 as f64, row[nb - 1].1 as f64) } else { (0.0, 0.0) };
-                    let (gt, ht) = (gt_k[cls], ht_k[cls]);
+                    let (nan_g, nan_h) = if def_left { row[nb - 1] } else { (0.0, 0.0) };
+                    let (gt, ht) = (gt_k[cls] as f32, ht_k[cls] as f32);
                     ht_tot += ht;
-                    let (mut gl_b, mut hl_b) = (0.0f64, 0.0f64);
-                    for bin in 0..m {
-                        gl_b += row[bin].0 as f64;
-                        hl_b += row[bin].1 as f64;
-                        let gl = gl_b + nan_g;
-                        let hl = hl_b + nan_h;
-                        let (gr, hr) = (gt - gl, ht - hl);
-                        let (gls, grs) = (soft_thresh(gl, alpha), soft_thresh(gr, alpha));
-                        scores[bin] += gls * gls / (hl + lambda) + grs * grs / (hr + lambda);
-                        hl_tot[bin] += hl;
+                    let (mut gl_b, mut hl_b) = (nan_g, nan_h);
+                    if alpha32 <= 0.0 {
+                        for bin in 0..m {
+                            gl_b += row[bin].0;
+                            hl_b += row[bin].1;
+                            let (gr, hr) = (gt - gl_b, ht - hl_b);
+                            scores[bin] += gl_b * gl_b / (hl_b + lam32) + gr * gr / (hr + lam32);
+                            hl_tot[bin] += hl_b;
+                        }
+                    } else {
+                        for bin in 0..m {
+                            gl_b += row[bin].0;
+                            hl_b += row[bin].1;
+                            let (gr, hr) = (gt - gl_b, ht - hl_b);
+                            let (gls, grs) = (soft_thresh(gl_b as f64, alpha), soft_thresh(gr as f64, alpha));
+                            scores[bin] += (gls * gls / (hl_b as f64 + lambda) + grs * grs / (hr as f64 + lambda)) as f32;
+                            hl_tot[bin] += hl_b;
+                        }
                     }
                 }
                 for bin in 0..m {
                     let hl = hl_tot[bin];
                     let hr = ht_tot - hl;
-                    if hl < min_h || hr < min_h {
+                    if hl < min_h32 || hr < min_h32 {
                         continue;
                     }
-                    let gain = scores[bin] - parent_sum - gamma;
+                    let gain = scores[bin] as f64 - parent_sum - gamma;
                     if gain > 1e-9 && best.is_none_or(|(_, _, _, _, b)| gain > b) {
                         best = Some((f, bin, 0, def_left, gain));
                     }
