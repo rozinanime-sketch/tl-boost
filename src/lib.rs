@@ -4316,8 +4316,207 @@ fn best_symmetric_split(
     best
 }
 
+fn histograms_vec(
+    pool: &ThreadPool,
+    scratch: &HistScratch,
+    c: &Columns,
+    gh_k: &[Vec<(f32, f32)>],
+    jobs: &[&[u32]],
+) -> Vec<Vec<Hist>> {
+    let k = gh_k.len();
+    let total: usize = jobs.iter().map(|j| j.len()).sum();
+    let t = threads();
+    let n = gh_k[0].len();
+    let mut out: Vec<Vec<Hist>> = (0..k)
+        .map(|_| (0..jobs.len()).map(|_| scratch.take(true)).collect())
+        .collect();
+    if total == 0 {
+        return out;
+    }
+    if total < 1024 || t <= 1 {
+        for (cls, gh) in gh_k.iter().enumerate() {
+            for (job_idx, &rows) in jobs.iter().enumerate() {
+                histogram_into(c.x_bin, c.d, c.bins, gh, rows, &mut out[cls][job_idx]);
+            }
+        }
+        return out;
+    }
+    if jobs.len() * c.d >= t * 2 && c.bins.n_bins.iter().all(|&b| b <= 256) {
+        #[derive(Clone, Copy)]
+        struct DisjointVec(*mut (f32, f32));
+        // SAFETY: каждая пара `(job_idx, f)` пишет только в непересекающийся диапазон `[off..off + nb]` каждого класса `cls`.
+        unsafe impl Send for DisjointVec {}
+        // SAFETY: каждая пара `(job_idx, f)` пишет только в непересекающийся диапазон `[off..off + nb]` каждого класса `cls`.
+        unsafe impl Sync for DisjointVec {}
+
+        let ptrs: Vec<Vec<DisjointVec>> = out
+            .iter_mut()
+            .map(|cls_h| cls_h.iter_mut().map(|h| DisjointVec(h.as_mut_ptr())).collect())
+            .collect();
+        let total_tasks = jobs.len() * c.d;
+        let tn = t.min(total_tasks);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        pool.run(tn, &|_wid| {
+            let mut buf64 = vec![[(0.0f32, 0.0f32); 64]; k];
+            let mut buf256: Vec<[(f32, f32); 256]> = Vec::new();
+            loop {
+                let task_id = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if task_id >= total_tasks {
+                    break;
+                }
+                let job_idx = task_id / c.d;
+                let f = task_id % c.d;
+                let off = c.bins.offset[f];
+                let nb = c.bins.n_bins[f];
+                let col = &c.hist_x_col[f * n..(f + 1) * n];
+                let rows = jobs[job_idx];
+                if nb <= 64 {
+                    for h in &mut buf64 {
+                        h.fill((0.0, 0.0));
+                    }
+                    for &r in rows {
+                        let i = r as usize;
+                        let b = (col[i] as usize) & 63;
+                        for cls in 0..k {
+                            let (g, h) = gh_k[cls][i];
+                            buf64[cls][b].0 += g;
+                            buf64[cls][b].1 += h;
+                        }
+                    }
+                    for cls in 0..k {
+                        // SAFETY: `(job_idx, f)` уникален и пишет в непересекающийся `[off..off + nb]`.
+                        let dst = unsafe { std::slice::from_raw_parts_mut(ptrs[cls][job_idx].0.add(off), nb) };
+                        dst.copy_from_slice(&buf64[cls][..nb]);
+                    }
+                } else {
+                    if buf256.is_empty() {
+                        buf256.resize(k, [(0.0f32, 0.0f32); 256]);
+                    }
+                    for h in &mut buf256 {
+                        h.fill((0.0, 0.0));
+                    }
+                    for &r in rows {
+                        let i = r as usize;
+                        let b = col[i] as usize;
+                        for cls in 0..k {
+                            let (g, h) = gh_k[cls][i];
+                            buf256[cls][b].0 += g;
+                            buf256[cls][b].1 += h;
+                        }
+                    }
+                    for cls in 0..k {
+                        // SAFETY: `(job_idx, f)` уникален и пишет в непересекающийся `[off..off + nb]`.
+                        let dst = unsafe { std::slice::from_raw_parts_mut(ptrs[cls][job_idx].0.add(off), nb) };
+                        dst.copy_from_slice(&buf256[cls][..nb]);
+                    }
+                }
+            }
+        });
+        return out;
+    }
+
+    let piece = (total / t).max(1024);
+    let tasks: Vec<(usize, &[u32])> =
+        jobs.iter().enumerate().flat_map(|(j, r)| r.chunks(piece).map(move |p| (j, p))).collect();
+    let nt = tasks.len();
+    let used = t.min(nt);
+    let need = k * jobs.len();
+    pool.run(used, &|wid| {
+        let k0 = wid * nt / used;
+        let k1 = (wid + 1) * nt / used;
+        let mut local = scratch.per_thread[wid].lock().unwrap();
+        while local.len() < need {
+            local.push(vec![(0.0, 0.0); scratch.bins_total]);
+        }
+        for hbuf in local.iter_mut().take(need) {
+            hbuf.fill((0.0, 0.0));
+        }
+        let offsets = &c.bins.offset;
+        for &(job, rows) in &tasks[k0..k1] {
+            for &r in rows {
+                let i = r as usize;
+                let row_bins = &c.x_bin[i * c.d..(i + 1) * c.d];
+                for cls in 0..k {
+                    let (gi, hi) = gh_k[cls][i];
+                    let hist = &mut local[cls * jobs.len() + job];
+                    for (&off, &b) in offsets.iter().zip(row_bins.iter()) {
+                        let cell = &mut hist[off + b as usize];
+                        cell.0 += gi;
+                        cell.1 += hi;
+                    }
+                }
+            }
+        }
+    });
+    for slot in scratch.per_thread.iter().take(used) {
+        let local = slot.lock().unwrap();
+        for cls in 0..k {
+            for job in 0..jobs.len() {
+                add_hist(&mut out[cls][job], &local[cls * jobs.len() + job]);
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_vec_leaf(
+    node: usize,
+    row_slice: &[u32],
+    sums: impl Iterator<Item = (f64, f64)>,
+    k: usize,
+    p: &Params,
+    leaves: &mut Vec<f32>,
+    pred: &mut [f32],
+    nodes: &mut [Node],
+) {
+    let leaf_idx = leaves.len() / k;
+    for (gt, ht) in sums {
+        let (_, v) = leaf_smoothed_clamped(gt, ht, 0.0, (f64::NEG_INFINITY, f64::INFINITY), p);
+        leaves.push(v);
+    }
+    let lslice = &leaves[leaf_idx * k..(leaf_idx + 1) * k];
+    for &i in row_slice {
+        let dst = &mut pred[i as usize * k..(i as usize + 1) * k];
+        for (dv, &sv) in dst.iter_mut().zip(lslice) {
+            *dv += sv;
+        }
+    }
+    nodes[node] = Node::leaf(leaf_idx as f32);
+}
+
+struct VecLeafCand {
+    gain: f64,
+    node: usize,
+    a: usize,
+    b: usize,
+    depth: usize,
+    hists: Vec<Hist>,
+    f: usize,
+    bin: usize,
+    cat_mask: u128,
+    default_left: bool,
+}
+
+impl PartialEq for VecLeafCand {
+    fn eq(&self, other: &Self) -> bool {
+        self.node == other.node
+    }
+}
+impl Eq for VecLeafCand {}
+impl PartialOrd for VecLeafCand {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for VecLeafCand {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.gain.total_cmp(&other.gain).then_with(|| other.node.cmp(&self.node))
+    }
+}
+
 #[allow(clippy::type_complexity)]
-fn grow_vector_leaf(
+fn grow_vector_leaf_lw(
     ctx: &TreeCtx<'_>,
     gh_k: &[Vec<(f32, f32)>],
     rows: &mut [u32],
@@ -4332,36 +4531,121 @@ fn grow_vector_leaf(
     let mut nodes = vec![Node::leaf(0.0)];
     let mut leaves: Vec<f32> = Vec::new();
     let mut cat_masks: Vec<u128> = Vec::new();
-    let root_hists: Vec<Hist> = (0..k)
-        .map(|cls| histograms(pool, hscratch, c, &gh_k[cls], &[&rows[..]]).pop().expect("one job"))
-        .collect();
-    let mut frontier: Vec<(usize, usize, usize, Vec<Hist>)> = vec![(0, 0, len, root_hists)];
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_vec_leaf(
-        node: usize,
-        row_slice: &[u32],
-        sums: impl Iterator<Item = (f64, f64)>,
-        k: usize,
-        p: &Params,
-        leaves: &mut Vec<f32>,
-        pred: &mut [f32],
-        nodes: &mut [Node],
-    ) {
-        let leaf_idx = leaves.len() / k;
-        for (gt, ht) in sums {
-            let (_, v) = leaf_smoothed_clamped(gt, ht, 0.0, (f64::NEG_INFINITY, f64::INFINITY), p);
-            leaves.push(v);
+    let mut root_by_cls = histograms_vec(pool, hscratch, c, gh_k, &[&rows[..]]);
+    let root_hists: Vec<Hist> = (0..k).map(|cls| std::mem::take(&mut root_by_cls[cls][0])).collect();
+    let mut heap = std::collections::BinaryHeap::new();
+    if let Some((f, bin, cat_mask, default_left, gain)) = best_split_vec(ctx, &root_hists, 0) {
+        heap.push(VecLeafCand { gain, node: 0, a: 0, b: len, depth: 0, hists: root_hists, f, bin, cat_mask, default_left });
+    } else {
+        emit_vec_leaf(0, rows, root_hists.iter().map(|h| totals(bins, h)), k, p, &mut leaves, pred, &mut nodes);
+        for h in root_hists {
+            hscratch.put(h);
         }
-        let lslice = &leaves[leaf_idx * k..(leaf_idx + 1) * k];
-        for &i in row_slice {
-            let dst = &mut pred[i as usize * k..(i as usize + 1) * k];
-            for (dv, &sv) in dst.iter_mut().zip(lslice) {
-                *dv += sv;
+        return Tree::VectorLeaf { nodes, cat_masks, k, leaves };
+    }
+    let mut leaves_count = 1usize;
+    while leaves_count < p.max_leaves {
+        let Some(mut cand) = heap.pop() else { break };
+        gain_by_feature[cand.f] += cand.gain;
+        let col = &c.x_col[cand.f * n..(cand.f + 1) * n];
+        let nan_bin = c.orig_n_bins[cand.f] - 1;
+        let m = cand.a + partition_node(pool, &mut rows[cand.a..cand.b], spare, col, nan_bin, cand.bin, cand.cat_mask, cand.default_left);
+        let (li, ri) = (nodes.len(), nodes.len() + 1);
+        nodes.push(Node::leaf(0.0));
+        nodes.push(Node::leaf(0.0));
+        let cat_idx = if cand.cat_mask != 0 {
+            let ci = cat_masks.len();
+            cat_masks.push(cand.cat_mask);
+            Some(ci)
+        } else {
+            None
+        };
+        let threshold = if cand.cat_mask != 0 { 0.0 } else { c.edges[cand.f][cand.bin] };
+        nodes[cand.node] = Node::split(cand.f, threshold, cat_idx, li, ri, cand.default_left);
+        leaves_count += 1;
+
+        let child_depth = cand.depth + 1;
+        let can_split_children = (p.depth == 0 || child_depth < p.depth) && leaves_count < p.max_leaves;
+        if !can_split_children {
+            for &(cnode, ca, cb) in &[(li, cand.a, m), (ri, m, cand.b)] {
+                let sums = (0..k).map(|cls| {
+                    let (mut gs, mut hs) = (0.0f64, 0.0f64);
+                    for &i in &rows[ca..cb] {
+                        let (g, h) = gh_k[cls][i as usize];
+                        gs += g as f64;
+                        hs += h as f64;
+                    }
+                    (gs, hs)
+                });
+                emit_vec_leaf(cnode, &rows[ca..cb], sums, k, p, &mut leaves, pred, &mut nodes);
+            }
+            for h in cand.hists {
+                hscratch.put(h);
+            }
+            continue;
+        }
+
+        let left_smaller = m - cand.a <= cand.b - m;
+        let small_rows = if left_smaller { &rows[cand.a..m] } else { &rows[m..cand.b] };
+        let mut small_by_cls = histograms_vec(pool, hscratch, c, gh_k, &[small_rows]);
+        let mut hl = Vec::with_capacity(k);
+        let mut hr = Vec::with_capacity(k);
+        for cls in 0..k {
+            let sh = std::mem::take(&mut small_by_cls[cls][0]);
+            sub_hist(&mut cand.hists[cls], &sh);
+            if left_smaller {
+                hl.push(sh);
+            } else {
+                hr.push(sh);
             }
         }
-        nodes[node] = Node::leaf(leaf_idx as f32);
+        if left_smaller {
+            hr = cand.hists;
+        } else {
+            hl = cand.hists;
+        }
+        for (cnode, ca, cb, chists) in [(li, cand.a, m, hl), (ri, m, cand.b, hr)] {
+            if let Some((f, bin, cat_mask, default_left, gain)) = best_split_vec(ctx, &chists, cnode) {
+                heap.push(VecLeafCand { gain, node: cnode, a: ca, b: cb, depth: child_depth, hists: chists, f, bin, cat_mask, default_left });
+            } else {
+                emit_vec_leaf(cnode, &rows[ca..cb], chists.iter().map(|h| totals(bins, h)), k, p, &mut leaves, pred, &mut nodes);
+                for h in chists {
+                    hscratch.put(h);
+                }
+            }
+        }
     }
+    for cand in heap {
+        emit_vec_leaf(cand.node, &rows[cand.a..cand.b], cand.hists.iter().map(|h| totals(bins, h)), k, p, &mut leaves, pred, &mut nodes);
+        for h in cand.hists {
+            hscratch.put(h);
+        }
+    }
+    Tree::VectorLeaf { nodes, cat_masks, k, leaves }
+}
+
+#[allow(clippy::type_complexity)]
+fn grow_vector_leaf(
+    ctx: &TreeCtx<'_>,
+    gh_k: &[Vec<(f32, f32)>],
+    rows: &mut [u32],
+    spare: &mut Vec<u32>,
+    gain_by_feature: &mut [f64],
+    pred: &mut [f32],
+) -> Tree {
+    if ctx.p.max_leaves >= 2 {
+        return grow_vector_leaf_lw(ctx, gh_k, rows, spare, gain_by_feature, pred);
+    }
+    let (pool, hscratch, c, p) = (ctx.pool, ctx.hscratch, ctx.c, ctx.p);
+    let k = gh_k.len();
+    let (bins, n, len) = (c.bins, gh_k[0].len(), rows.len());
+    spare.resize(len, 0);
+    let mut nodes = vec![Node::leaf(0.0)];
+    let mut leaves: Vec<f32> = Vec::new();
+    let mut cat_masks: Vec<u128> = Vec::new();
+    let mut root_by_cls = histograms_vec(pool, hscratch, c, gh_k, &[&rows[..]]);
+    let root_hists: Vec<Hist> = (0..k).map(|cls| std::mem::take(&mut root_by_cls[cls][0])).collect();
+    let mut frontier: Vec<(usize, usize, usize, Vec<Hist>)> = vec![(0, 0, len, root_hists)];
 
     for level in 0..p.depth {
         let last = level + 1 == p.depth;
@@ -4417,9 +4701,7 @@ fn grow_vector_leaf(
         }
         let small_refs: Vec<&[u32]> =
             split.iter().map(|&(_, _, a, m, b, _, left)| if left { &rows[a..m] } else { &rows[m..b] }).collect();
-        let mut small_by_cls: Vec<Vec<Hist>> = (0..k)
-            .map(|cls| histograms(pool, hscratch, c, &gh_k[cls], &small_refs))
-            .collect();
+        let mut small_by_cls = histograms_vec(pool, hscratch, c, gh_k, &small_refs);
         frontier = Vec::with_capacity(split.len() * 2);
         for (idx, (li, ri, a, m, b, mut hists, left)) in split.into_iter().enumerate() {
             let mut hl = Vec::with_capacity(k);

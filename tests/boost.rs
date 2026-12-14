@@ -654,4 +654,8 @@ fn vector_leaf_multiclass_learns_and_roundtrips() {
     }
     let back = Model::load(&m.save()).unwrap();
     assert_eq!(back.predict_proba(ds.row(0)), m.predict_proba(ds.row(0)));
+
+    let mlw = train(&ds, Objective::Multiclass, &Params { trees: 40, depth: 0, max_leaves: 15, vector_leaf: true, ..Params::default() }, &["a", "b"]);
+    let acc_lw = (0..n).filter(|&i| mlw.predict_class(ds.row(i)) == ds.y[i] as usize).count() as f32 / n as f32;
+    assert!(acc_lw > 0.90, "vector_leaf leafwise acc={acc_lw}");
 }
