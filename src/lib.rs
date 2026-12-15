@@ -3788,6 +3788,7 @@ fn grow_single_pool(
         part_frontier: SyncCell<Vec<(usize, usize, usize, usize, usize, u128, bool)>>,
         part_next: AtomicUsize,
         part_ms: SyncCell<Vec<AtomicUsize>>,
+        last_jobs: SyncCell<Vec<(usize, usize, usize, usize, usize, u128, bool, f32, f32)>>,
     }
 
     let shared = Shared {
@@ -3809,6 +3810,7 @@ fn grow_single_pool(
         part_frontier: SyncCell(UnsafeCell::new(Vec::new())),
         part_next: AtomicUsize::new(0),
         part_ms: SyncCell(UnsafeCell::new(Vec::new())),
+        last_jobs: SyncCell(UnsafeCell::new(Vec::new())),
     };
 
     let rows_ptr = SyncPtr(rows.as_mut_ptr());
@@ -4022,6 +4024,34 @@ fn grow_single_pool(
     let tree_res: SyncCell<Option<Tree>> = SyncCell(UnsafeCell::new(None));
     let pred_ptr = SyncPtr(pred.as_mut_ptr());
     let gain_ptr = SyncPtr(gain_by_feature.as_mut_ptr());
+    let run_last_pred = || {
+        let (rp, pp) = (rows_ptr, pred_ptr);
+        // SAFETY: отрезки `rslice[a..b]` не пересекаются между задачами `k`, поэтому индексы `i` уникальны.
+        let (jobs, rslice) = unsafe { (&*shared.last_jobs.get(), std::slice::from_raw_parts(rp.0, len)) };
+        loop {
+            let k = shared.part_next.fetch_add(1, Ordering::Relaxed);
+            if k >= jobs.len() {
+                break;
+            }
+            let (a, b, f, nan_bin, bin, cat_mask, default_left, vl, vr) = jobs[k];
+            let col = &c.x_col[f * n..(f + 1) * n];
+            for &i in &rslice[a..b] {
+                let idx = i as usize;
+                let cb = col[idx] as usize;
+                let go_left = if cb == nan_bin {
+                    default_left
+                } else if cat_mask != 0 {
+                    ((cat_mask >> (cb as u32)) & 1) != 0
+                } else {
+                    cb <= bin
+                };
+                // SAFETY: `idx < n` и не пересекается между задачами `k`.
+                unsafe {
+                    *pp.0.add(idx) += if go_left { vl } else { vr };
+                }
+            }
+        }
+    };
 
     pool.run(t, &|wid| {
         let (rp, sp, pp, gp) = (rows_ptr, spare_ptr, pred_ptr, gain_ptr);
@@ -4033,6 +4063,7 @@ fn grow_single_pool(
                     1 => run_split(wid),
                     2 => run_part(wid),
                     3 => run_part_frontier(),
+                    4 => run_last_pred(),
                     _ => break,
                 }
                 shared.barrier.wait();
@@ -4169,16 +4200,18 @@ fn grow_single_pool(
             let mut par_idx = vec![usize::MAX; frontier.len()];
             let mut total_part_rows = 0usize;
             let mut max_part_rows = 0usize;
-            for (fi, (&(_, a, b, _), &(_, _, cand))) in frontier.iter().zip(node_splits.iter()).enumerate() {
-                if let Some((f, bin, cat_mask, default_left, _)) = cand {
-                    let plen = b - a;
-                    total_part_rows += plen;
-                    max_part_rows = max_part_rows.max(plen);
-                    par_idx[fi] = par_jobs.len();
-                    par_jobs.push((a, b, f, c.orig_n_bins[f] - 1, bin, cat_mask, default_left));
+            if !last {
+                for (fi, (&(_, a, b, _), &(_, _, cand))) in frontier.iter().zip(node_splits.iter()).enumerate() {
+                    if let Some((f, bin, cat_mask, default_left, _)) = cand {
+                        let plen = b - a;
+                        total_part_rows += plen;
+                        max_part_rows = max_part_rows.max(plen);
+                        par_idx[fi] = par_jobs.len();
+                        par_jobs.push((a, b, f, c.orig_n_bins[f] - 1, bin, cat_mask, default_left));
+                    }
                 }
             }
-            let use_par_frontier_part = par_jobs.len() >= 2 && total_part_rows >= 4096 && max_part_rows < 65536;
+            let use_par_frontier_part = !last && par_jobs.len() >= 2 && total_part_rows >= 4096 && max_part_rows < 65536;
             let par_ms: Vec<usize> = if use_par_frontier_part {
                 // SAFETY: `wid == 0` готовит `part_frontier` и `part_ms` до барьера.
                 unsafe {
@@ -4199,6 +4232,7 @@ fn grow_single_pool(
             };
 
             let mut split = Vec::new();
+            let mut last_jobs = Vec::new();
             for (fi, ((node, a, b, hist), (gt, ht, cand))) in frontier.into_iter().zip(node_splits).enumerate() {
                 let (pw, bnd) = node_meta[node];
                 let Some((f, bin, cat_mask, default_left, gain)) = cand else {
@@ -4211,6 +4245,30 @@ fn grow_single_pool(
                 gn_mut[f] += gain;
                 let col = &c.x_col[f * n..(f + 1) * n];
                 let nan_bin = c.orig_n_bins[f] - 1;
+                let (gl, hl) = child_sums(ctx, &hist, (f, bin, cat_mask, default_left), gt, ht);
+                let (li, ri) = (nodes.len(), nodes.len() + 1);
+                let (wl_raw, vl) = leaf_smoothed_clamped(gl, hl, pw, bnd, p);
+                let (wr_raw, vr) = leaf_smoothed_clamped(gt - gl, ht - hl, pw, bnd, p);
+                let mono = ctx.monotone.get(f).copied().unwrap_or(0);
+                let (bl, br) = split_bounds(mono, wl_raw, wr_raw, bnd);
+                nodes.push(Node::leaf(vl));
+                nodes.push(Node::leaf(vr));
+                node_meta.push((wl_raw, bl));
+                node_meta.push((wr_raw, br));
+                let cat_idx = if cat_mask != 0 {
+                    let ci = cat_masks.len();
+                    cat_masks.push(cat_mask);
+                    Some(ci)
+                } else {
+                    None
+            };
+                let threshold = if cat_mask != 0 { 0.0 } else { c.edges[f][bin] };
+                nodes[node] = Node::split(f, threshold, cat_idx, li, ri, default_left);
+                if last {
+                    hscratch.put(hist);
+                    last_jobs.push((a, b, f, nan_bin, bin, cat_mask, default_left, vl, vr));
+                    continue;
+                }
                 let m = if use_par_frontier_part {
                     par_ms[par_idx[fi]]
                 } else {
@@ -4262,32 +4320,20 @@ fn grow_single_pool(
                     m_i
                 }
             };
-                let (gl, hl) = child_sums(ctx, &hist, (f, bin, cat_mask, default_left), gt, ht);
-                let (li, ri) = (nodes.len(), nodes.len() + 1);
-                let (wl_raw, vl) = leaf_smoothed_clamped(gl, hl, pw, bnd, p);
-                let (wr_raw, vr) = leaf_smoothed_clamped(gt - gl, ht - hl, pw, bnd, p);
-                let mono = ctx.monotone.get(f).copied().unwrap_or(0);
-                let (bl, br) = split_bounds(mono, wl_raw, wr_raw, bnd);
-                nodes.push(Node::leaf(vl));
-                nodes.push(Node::leaf(vr));
-                node_meta.push((wl_raw, bl));
-                node_meta.push((wr_raw, br));
-                let cat_idx = if cat_mask != 0 {
-                    let ci = cat_masks.len();
-                    cat_masks.push(cat_mask);
-                    Some(ci)
-                } else {
-                    None
-            };
-                let threshold = if cat_mask != 0 { 0.0 } else { c.edges[f][bin] };
-                nodes[node] = Node::split(f, threshold, cat_idx, li, ri, default_left);
-                if last {
-                    add(pr_mut, &r_mut[a..m], vl);
-                    add(pr_mut, &r_mut[m..b], vr);
-                    hscratch.put(hist);
-                    continue;
-                }
                 split.push((li, ri, a, m, b, hist, m - a <= b - m));
+            }
+            if last {
+                if !last_jobs.is_empty() {
+                    // SAFETY: `wid == 0` готовит `last_jobs` до барьера.
+                    unsafe { *shared.last_jobs.get() = last_jobs; }
+                    shared.part_next.store(0, Ordering::Relaxed);
+                    shared.phase.store(4, Ordering::Release);
+                    shared.barrier.wait();
+                    run_last_pred();
+                    shared.barrier.wait();
+                }
+                frontier = Vec::new();
+                break;
             }
             if split.is_empty() {
                 frontier = Vec::new();
@@ -4314,7 +4360,7 @@ fn grow_single_pool(
         }
         // SAFETY: `tree_res` записывается только `wid == 0` перед финальным барьером.
         unsafe { *tree_res.get() = Some(Tree::Standard { nodes, cat_masks }); }
-        shared.phase.store(4, Ordering::Release);
+        shared.phase.store(5, Ordering::Release);
         shared.barrier.wait();
     });
 
