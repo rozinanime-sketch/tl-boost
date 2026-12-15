@@ -700,6 +700,127 @@ unsafe fn predict_8_avx2(nodes: &[Node], cat_masks: &[u128], xc: &[f32], d: usiz
     }
 }
 
+/// Компактный 8-байтный узел для быстрого батчевого инференса (вдвое меньше в L1/L2, `right == left + 1`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FlatNode {
+    val: f32,
+    meta: u32,
+}
+
+impl FlatNode {
+    #[inline]
+    fn left(self) -> usize {
+        (self.meta & 0xFFFF) as usize
+    }
+    #[inline]
+    fn feat(self) -> usize {
+        ((self.meta >> 16) & 0x7FFF) as usize
+    }
+    #[inline]
+    fn default_left(self) -> bool {
+        (self.meta >> 31) != 0
+    }
+}
+
+fn build_flat_trees(trees: &[Tree]) -> (Vec<FlatNode>, Vec<(u32, u32)>) {
+    let mut pool = Vec::new();
+    let mut ranges = Vec::with_capacity(trees.len());
+    for t in trees {
+        let (nodes, cat_masks) = match t {
+            Tree::Standard { nodes, cat_masks } | Tree::VectorLeaf { nodes, cat_masks, .. } => (nodes, cat_masks),
+            _ => return (Vec::new(), Vec::new()),
+        };
+        if !cat_masks.is_empty() || nodes.len() > 65_534 {
+            return (Vec::new(), Vec::new());
+        }
+        let start = pool.len() as u32;
+        for &n in nodes {
+            if n.left == 0 {
+                pool.push(FlatNode { val: n.val(), meta: 0 });
+            } else {
+                if n.is_cat() || n.feature_idx() >= 32_768 || n.left >= 65_536 || n.right != n.left + 1 {
+                    return (Vec::new(), Vec::new());
+                }
+                let meta = (n.left & 0xFFFF)
+                    | (((n.feature_idx() as u32) & 0x7FFF) << 16)
+                    | (if n.default_left() { 1u32 << 31 } else { 0 });
+                pool.push(FlatNode { val: n.val(), meta });
+            }
+        }
+        ranges.push((start, pool.len() as u32));
+    }
+    (pool, ranges)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn predict_8_avx2_flat(nodes: &[FlatNode], xc: &[f32], d: usize) -> [f32; 8] {
+    use std::arch::x86_64::*;
+    // SAFETY: `nodes` непуст, `xc` вмещает `8 * d`, все индексы в `nodes` провалидированы в `build_flat_trees`.
+    unsafe {
+        let base = xc.as_ptr();
+        let n0 = *nodes.get_unchecked(0);
+        let l0 = n0.left();
+        if l0 == 0 {
+            return [n0.val; 8];
+        }
+        let f0 = n0.feat();
+        let thr0 = _mm256_set1_ps(n0.val);
+        let vs0 = _mm256_set_ps(
+            *base.add(7 * d + f0), *base.add(6 * d + f0), *base.add(5 * d + f0), *base.add(4 * d + f0),
+            *base.add(3 * d + f0), *base.add(2 * d + f0), *base.add(d + f0), *base.add(f0),
+        );
+        let mut go0 = _mm256_movemask_ps(_mm256_cmp_ps(vs0, thr0, _CMP_LE_OQ)) as u32;
+        if n0.default_left() {
+            go0 |= _mm256_movemask_ps(_mm256_cmp_ps(vs0, vs0, _CMP_UNORD_Q)) as u32;
+        }
+        let mut idx = [
+            l0 + ((go0 & 1) ^ 1) as usize,
+            l0 + (((go0 >> 1) & 1) ^ 1) as usize,
+            l0 + (((go0 >> 2) & 1) ^ 1) as usize,
+            l0 + (((go0 >> 3) & 1) ^ 1) as usize,
+            l0 + (((go0 >> 4) & 1) ^ 1) as usize,
+            l0 + (((go0 >> 5) & 1) ^ 1) as usize,
+            l0 + (((go0 >> 6) & 1) ^ 1) as usize,
+            l0 + (((go0 >> 7) & 1) ^ 1) as usize,
+        ];
+        loop {
+            let ns = [
+                *nodes.get_unchecked(idx[0]), *nodes.get_unchecked(idx[1]), *nodes.get_unchecked(idx[2]), *nodes.get_unchecked(idx[3]),
+                *nodes.get_unchecked(idx[4]), *nodes.get_unchecked(idx[5]), *nodes.get_unchecked(idx[6]), *nodes.get_unchecked(idx[7]),
+            ];
+            if ((ns[0].meta | ns[1].meta | ns[2].meta | ns[3].meta | ns[4].meta | ns[5].meta | ns[6].meta | ns[7].meta) & 0xFFFF) == 0 {
+                return [ns[0].val, ns[1].val, ns[2].val, ns[3].val, ns[4].val, ns[5].val, ns[6].val, ns[7].val];
+            }
+            let thrs = _mm256_set_ps(
+                ns[7].val, ns[6].val, ns[5].val, ns[4].val,
+                ns[3].val, ns[2].val, ns[1].val, ns[0].val,
+            );
+            let vs = _mm256_set_ps(
+                *base.add(7 * d + ns[7].feat()), *base.add(6 * d + ns[6].feat()),
+                *base.add(5 * d + ns[5].feat()), *base.add(4 * d + ns[4].feat()),
+                *base.add(3 * d + ns[3].feat()), *base.add(2 * d + ns[2].feat()),
+                *base.add(d + ns[1].feat()), *base.add(ns[0].feat()),
+            );
+            let mut go_left = _mm256_movemask_ps(_mm256_cmp_ps(vs, thrs, _CMP_LE_OQ)) as u32;
+            let nan = _mm256_movemask_ps(_mm256_cmp_ps(vs, vs, _CMP_UNORD_Q)) as u32;
+            if nan != 0 {
+                for (k, &n) in ns.iter().enumerate() {
+                    if ((nan >> k) & 1) != 0 && n.default_left() {
+                        go_left |= 1 << k;
+                    }
+                }
+            }
+            for (k, &n) in ns.iter().enumerate() {
+                let left = n.left();
+                let nxt = left + (((go_left >> k) & 1) ^ 1) as usize;
+                idx[k] = if left != 0 { nxt } else { idx[k] };
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Model {
     pub objective: Objective,
@@ -708,6 +829,8 @@ pub struct Model {
     class_base: Vec<f32>,
     n_classes: usize,
     trees: Vec<Tree>,
+    flat_pool: Vec<FlatNode>,
+    flat_ranges: Vec<(u32, u32)>,
     /// Суммарный выигрыш разбиений по каждому признаку — его «важность».
     pub gain: Vec<f64>,
     pool: std::sync::Arc<std::sync::OnceLock<ThreadPool>>,
@@ -786,8 +909,24 @@ impl Model {
             for (xc, oc) in x_blk.chunks(BLK * d).zip(o_blk.chunks_mut(BLK)) {
                 let (o8, o_rem) = oc.as_chunks_mut::<8>();
                 let rem_off = o8.len() * 8;
-                for t in self.trees.iter().step_by(step) {
+                for (ti, t) in self.trees.iter().step_by(step).enumerate() {
                     if use_avx2 {
+                        #[cfg(target_arch = "x86_64")]
+                        if !self.flat_ranges.is_empty() {
+                            let (s, e) = self.flat_ranges[ti * step];
+                            let fnodes = &self.flat_pool[s as usize..e as usize];
+                            for (k, o_arr) in o8.iter_mut().enumerate() {
+                                // SAFETY: `use_avx2` проверен выше, `xc` вмещает `8 * d`.
+                                let p = unsafe { predict_8_avx2_flat(fnodes, &xc[k * 8 * d..(k + 1) * 8 * d], d) };
+                                for j in 0..8 {
+                                    o_arr[j] += p[j];
+                                }
+                            }
+                            for (k, o) in o_rem.iter_mut().enumerate() {
+                                *o += t.predict(&xc[(rem_off + k) * d..(rem_off + k + 1) * d]);
+                            }
+                            continue;
+                        }
                         #[cfg(target_arch = "x86_64")]
                         if let Tree::Standard { nodes, cat_masks } = t {
                             for (k, o_arr) in o8.iter_mut().enumerate() {
@@ -878,19 +1017,36 @@ impl Model {
                 let n8 = rows_in_blk / 8;
                 let rem_off = n8 * 8;
                 if is_vec_leaf {
-                    for t in &self.trees {
+                    for (ti, t) in self.trees.iter().enumerate() {
                         if let Tree::VectorLeaf { nodes, cat_masks, k, leaves } = t {
                             if use_avx2 {
                                 #[cfg(target_arch = "x86_64")]
-                                for g in 0..n8 {
-                                    // SAFETY: `use_avx2` проверен выше, `xc` вмещает `8 * d`.
-                                    let p = unsafe { predict_8_avx2(nodes, cat_masks, &xc[g * 8 * d..(g + 1) * 8 * d], d) };
-                                    for (j, &pj) in p.iter().enumerate() {
-                                        let li = pj as usize;
-                                        let dst = &mut oc[(g * 8 + j) * nc..(g * 8 + j + 1) * nc];
-                                        let src = &leaves[li * k..(li + 1) * k];
-                                        for (dv, &sv) in dst.iter_mut().zip(src) {
-                                            *dv += sv;
+                                if !self.flat_ranges.is_empty() {
+                                    let (s, e) = self.flat_ranges[ti];
+                                    let fnodes = &self.flat_pool[s as usize..e as usize];
+                                    for g in 0..n8 {
+                                        // SAFETY: `use_avx2` проверен выше, `xc` вмещает `8 * d`.
+                                        let p = unsafe { predict_8_avx2_flat(fnodes, &xc[g * 8 * d..(g + 1) * 8 * d], d) };
+                                        for (j, &pj) in p.iter().enumerate() {
+                                            let li = pj as usize;
+                                            let dst = &mut oc[(g * 8 + j) * nc..(g * 8 + j + 1) * nc];
+                                            let src = &leaves[li * k..(li + 1) * k];
+                                            for (dv, &sv) in dst.iter_mut().zip(src) {
+                                                *dv += sv;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    for g in 0..n8 {
+                                        // SAFETY: `use_avx2` проверен выше, `xc` вмещает `8 * d`.
+                                        let p = unsafe { predict_8_avx2(nodes, cat_masks, &xc[g * 8 * d..(g + 1) * 8 * d], d) };
+                                        for (j, &pj) in p.iter().enumerate() {
+                                            let li = pj as usize;
+                                            let dst = &mut oc[(g * 8 + j) * nc..(g * 8 + j + 1) * nc];
+                                            let src = &leaves[li * k..(li + 1) * k];
+                                            for (dv, &sv) in dst.iter_mut().zip(src) {
+                                                *dv += sv;
+                                            }
                                         }
                                     }
                                 }
@@ -1093,6 +1249,9 @@ impl Model {
     pub fn truncated(&self, k: usize) -> Model {
         let mut m = self.clone();
         m.trees.truncate(k * self.tree_stride());
+        if !m.flat_ranges.is_empty() {
+            m.flat_ranges.truncate(k * self.tree_stride());
+        }
         m
     }
 
@@ -1543,6 +1702,7 @@ impl Model {
                 }
             }
         }
+        let (flat_pool, flat_ranges) = build_flat_trees(&trees);
         Ok(Model {
             objective,
             feature_names,
@@ -1550,6 +1710,8 @@ impl Model {
             class_base,
             n_classes,
             trees,
+            flat_pool,
+            flat_ranges,
             gain,
             pool: std::sync::Arc::new(std::sync::OnceLock::new()),
         })
@@ -2778,6 +2940,7 @@ fn train_inner(
     }
     let pool_cell = std::sync::OnceLock::new();
     let _ = pool_cell.set(pool);
+    let (flat_pool, flat_ranges) = build_flat_trees(&trees);
     Model {
         objective,
         feature_names: feature_names.iter().map(|s| s.to_string()).collect(),
@@ -2785,6 +2948,8 @@ fn train_inner(
         class_base,
         n_classes,
         trees,
+        flat_pool,
+        flat_ranges,
         gain: gain_by_feature,
         pool: std::sync::Arc::new(pool_cell),
     }
