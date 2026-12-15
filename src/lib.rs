@@ -223,22 +223,73 @@ impl Node {
     }
 }
 
+/// 256-битная маска категориальных значений (до 254 категорий в `u8`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+struct CatMask([u128; 2]);
+
+impl CatMask {
+    const ZERO: Self = CatMask([0, 0]);
+    #[inline]
+    fn is_zero(self) -> bool {
+        self.0[0] == 0 && self.0[1] == 0
+    }
+    #[inline]
+    fn contains(self, bit: u32) -> bool {
+        if bit < 128 {
+            ((self.0[0] >> bit) & 1) != 0
+        } else if bit < 256 {
+            ((self.0[1] >> (bit - 128)) & 1) != 0
+        } else {
+            false
+        }
+    }
+    #[inline]
+    fn set(&mut self, bit: u32) {
+        if bit < 128 {
+            self.0[0] |= 1u128 << bit;
+        } else if bit < 256 {
+            self.0[1] |= 1u128 << (bit - 128);
+        }
+    }
+}
+
+impl std::fmt::Display for CatMask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0[1] == 0 {
+            write!(f, "{}", self.0[0])
+        } else {
+            write!(f, "{:x}:{:x}", self.0[1], self.0[0])
+        }
+    }
+}
+
+impl std::str::FromStr for CatMask {
+    type Err = std::num::ParseIntError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if let Some((hi, lo)) = s.split_once(':') {
+            Ok(CatMask([u128::from_str_radix(lo, 16)?, u128::from_str_radix(hi, 16)?]))
+        } else {
+            Ok(CatMask([s.parse::<u128>()?, 0]))
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct SymSplit {
     feature: usize,
     threshold: f32,
-    cat_mask: u128,
+    cat_mask: CatMask,
     default_left: bool,
 }
 
 #[inline]
-fn split_go_left(v: f32, threshold: f32, cat_mask: u128, default_left: bool) -> bool {
+fn split_go_left(v: f32, threshold: f32, cat_mask: CatMask, default_left: bool) -> bool {
     if v.is_nan() {
         default_left
-    } else if cat_mask != 0 {
+    } else if !cat_mask.is_zero() {
         let c = v as i64;
-        if (0..128).contains(&c) {
-            ((cat_mask >> (c as u32)) & 1) != 0
+        if (0..256).contains(&c) {
+            cat_mask.contains(c as u32)
         } else {
             default_left
         }
@@ -249,13 +300,13 @@ fn split_go_left(v: f32, threshold: f32, cat_mask: u128, default_left: bool) -> 
 
 #[derive(Clone, Debug)]
 enum Tree {
-    Standard { nodes: Vec<Node>, cat_masks: Vec<u128> },
+    Standard { nodes: Vec<Node>, cat_masks: Vec<CatMask> },
     Symmetric { levels: Vec<SymSplit>, leaves: Vec<f32> },
-    VectorLeaf { nodes: Vec<Node>, cat_masks: Vec<u128>, k: usize, leaves: Vec<f32> },
+    VectorLeaf { nodes: Vec<Node>, cat_masks: Vec<CatMask>, k: usize, leaves: Vec<f32> },
 }
 
 #[inline]
-fn std_predict(nodes: &[Node], cat_masks: &[u128], row: &[f32]) -> f32 {
+fn std_predict(nodes: &[Node], cat_masks: &[CatMask], row: &[f32]) -> f32 {
     let mut i = 0usize;
     if cat_masks.is_empty() {
         loop {
@@ -277,7 +328,7 @@ fn std_predict(nodes: &[Node], cat_masks: &[u128], row: &[f32]) -> f32 {
         let (thr, mask) = if n.is_cat() {
             (0.0, cat_masks[n.cat_idx()])
         } else {
-            (n.val(), 0)
+            (n.val(), CatMask::ZERO)
         };
         let go_left = split_go_left(v, thr, mask, n.default_left());
         i = if go_left { n.left } else { n.right } as usize;
@@ -411,7 +462,7 @@ impl Tree {
         }
         fn walk_std(
             nodes: &[Node],
-            cat_masks: &[u128],
+            cat_masks: &[CatMask],
             u: usize,
             cover: f64,
             path: &[PathElem],
@@ -428,7 +479,7 @@ impl Tree {
                 return;
             }
             let f = n.feature_idx();
-            let (thr, mask) = if n.is_cat() { (0.0, cat_masks[n.cat_idx()]) } else { (n.val(), 0) };
+            let (thr, mask) = if n.is_cat() { (0.0, cat_masks[n.cat_idx()]) } else { (n.val(), CatMask::ZERO) };
             let go_left = split_go_left(ctx.row[f], thr, mask, n.default_left());
             let (hot, cold) = if go_left { (n.left as usize, n.right as usize) } else { (n.right as usize, n.left as usize) };
             let mut base_path = path.to_vec();
@@ -508,7 +559,7 @@ impl Tree {
 }
 
 #[inline]
-fn predict_8_scalar(nodes: &[Node], cat_masks: &[u128], xc: &[f32], d: usize) -> [f32; 8] {
+fn predict_8_scalar(nodes: &[Node], cat_masks: &[CatMask], xc: &[f32], d: usize) -> [f32; 8] {
     let r = |k: usize| &xc[k * d..(k + 1) * d];
     let mut idx = [0usize; 8];
     if cat_masks.is_empty() {
@@ -542,7 +593,7 @@ fn predict_8_scalar(nodes: &[Node], cat_masks: &[u128], xc: &[f32], d: usize) ->
             let n = ns[k];
             if n.left != 0 {
                 let v = r(k)[n.feature_idx()];
-                let (thr, mask) = if n.is_cat() { (0.0, cat_masks[n.cat_idx()]) } else { (n.val(), 0) };
+                let (thr, mask) = if n.is_cat() { (0.0, cat_masks[n.cat_idx()]) } else { (n.val(), CatMask::ZERO) };
                 let go_left = split_go_left(v, thr, mask, n.default_left());
                 idx[k] = if go_left { n.left as usize } else { n.right as usize };
             }
@@ -633,7 +684,7 @@ unsafe fn predict_8_avx2_num(nodes: &[Node], xc: &[f32], d: usize) -> [f32; 8] {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn predict_8_avx2(nodes: &[Node], cat_masks: &[u128], xc: &[f32], d: usize) -> [f32; 8] {
+unsafe fn predict_8_avx2(nodes: &[Node], cat_masks: &[CatMask], xc: &[f32], d: usize) -> [f32; 8] {
     if cat_masks.is_empty() {
         return predict_8_avx2_num(nodes, xc, d);
     }
@@ -1354,7 +1405,7 @@ impl Model {
                             l[id] = (2 * id + 1) as i32;
                             r[id] = (2 * id + 2) as i32;
                             sp[id] = lv.feature;
-                            co[id] = if lv.cat_mask != 0 { 0.0 } else { lv.threshold };
+                            co[id] = if !lv.cat_mask.is_zero() { 0.0 } else { lv.threshold };
                             df[id] = u8::from(lv.default_left);
                         }
                     }
@@ -1433,7 +1484,7 @@ impl Model {
         if !self.class_base.is_empty() {
             writeln!(s, "class_base {}", self.class_base.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ")).unwrap();
         }
-        let fmt_std = |nodes: &[Node], cat_masks: &[u128]| -> String {
+        let fmt_std = |nodes: &[Node], cat_masks: &[CatMask]| -> String {
             nodes
                 .iter()
                 .map(|&n| {
@@ -1462,7 +1513,7 @@ impl Model {
                     let lvs: Vec<String> = levels
                         .iter()
                         .map(|lv| {
-                            if lv.cat_mask != 0 {
+                            if !lv.cat_mask.is_zero() {
                                 format!("C{},{},{}", lv.feature, lv.cat_mask, lv.default_left as u8)
                             } else {
                                 format!("S{},{},{}", lv.feature, lv.threshold, lv.default_left as u8)
@@ -1534,7 +1585,7 @@ impl Model {
                         levels.push(SymSplit {
                             feature: p[0].parse().map_err(|_| bad(l))?,
                             threshold: p[1].parse().map_err(|_| bad(l))?,
-                            cat_mask: 0,
+                            cat_mask: CatMask::ZERO,
                             default_left: p[2] != "0",
                         });
                     } else {
@@ -1562,7 +1613,7 @@ impl Model {
                         if p.len() != 5 {
                             return Err(bad(l));
                         }
-                        let mask: u128 = p[1].parse().map_err(|_| bad(l))?;
+                        let mask: CatMask = p[1].parse().map_err(|_| bad(l))?;
                         let ci = cat_masks.len();
                         cat_masks.push(mask);
                         Node::split(p[0].parse().map_err(|_| bad(l))?, 0.0, Some(ci), p[2].parse().map_err(|_| bad(l))?, p[3].parse().map_err(|_| bad(l))?, p[4] != "0")
@@ -1589,7 +1640,7 @@ impl Model {
                     if p.len() != 5 {
                         return Err(bad(l));
                     }
-                    let mask: u128 = p[1].parse().map_err(|_| bad(l))?;
+                    let mask: CatMask = p[1].parse().map_err(|_| bad(l))?;
                     let ci = cat_masks.len();
                     cat_masks.push(mask);
                     Node::split(
@@ -1965,7 +2016,7 @@ fn fast_sigmoid(x: f32) -> f32 {
 /// конечные значения выше, а `edges.len() + 1` зарезервирована под `NaN`.
 fn bin_edges(values: &mut Vec<f32>, bins: usize) -> Vec<f32> {
     values.retain(|v| !v.is_nan());
-    values.sort_by(f32::total_cmp);
+    values.sort_unstable_by(f32::total_cmp);
     if values.len() <= 1 || values[0] == *values.last().unwrap() || bins <= 1 {
         return Vec::new();
     }
@@ -2307,7 +2358,7 @@ fn train_inner(
                     m = m.max(v as usize + 1);
                 }
             }
-            cat_counts[f] = m.clamp(2, 128);
+            cat_counts[f] = m.clamp(2, 254);
         }
     }
     let mut x_bin = vec![0u8; n * d];
@@ -3497,7 +3548,7 @@ fn partition_node(
     col: &[u8],
     nan_bin: usize,
     bin: usize,
-    cat_mask: u128,
+    cat_mask: CatMask,
     default_left: bool,
 ) -> usize {
     let len = rows.len();
@@ -3508,8 +3559,8 @@ fn partition_node(
             let cb = col[i as usize] as usize;
             let go_left = if cb == nan_bin {
                 default_left
-            } else if cat_mask != 0 {
-                ((cat_mask >> (cb as u32)) & 1) != 0
+            } else if !cat_mask.is_zero() {
+                cat_mask.contains(cb as u32)
             } else {
                 cb <= bin
             };
@@ -3541,8 +3592,8 @@ fn partition_node(
             let cb = col[i as usize] as usize;
             let go_left = if cb == nan_bin {
                 default_left
-            } else if cat_mask != 0 {
-                ((cat_mask >> (cb as u32)) & 1) != 0
+            } else if !cat_mask.is_zero() {
+                cat_mask.contains(cb as u32)
             } else {
                 cb <= bin
             };
@@ -3600,7 +3651,7 @@ fn grow_tree(
 fn child_sums(
     ctx: &TreeCtx<'_>,
     hist: &[(f32, f32)],
-    split: (usize, usize, u128, bool),
+    split: (usize, usize, CatMask, bool),
     gt: f64,
     ht: f64,
 ) -> (f64, f64) {
@@ -3634,10 +3685,10 @@ fn child_sums(
     } else {
         let col_idx = c.efb.map_or(f, |e| e.feat_to_col[f].0);
         let row = &hist[bins.offset[col_idx]..bins.offset[col_idx] + bins.n_bins[col_idx]];
-        let (mut c0, mut c1) = if cat_mask != 0 {
+        let (mut c0, mut c1) = if !cat_mask.is_zero() {
             let (mut s0, mut s1) = (0.0f64, 0.0f64);
             for (cb, &(cg, ch)) in row.iter().enumerate().take(nan_bin) {
-                if ((cat_mask >> (cb as u32)) & 1) != 0 {
+                if cat_mask.contains(cb as u32) {
                     s0 += cg as f64;
                     s1 += ch as f64;
                 }
@@ -3783,12 +3834,12 @@ fn grow_single_pool(
         split_nodes: SyncCell<Vec<(usize, *const (f32, f32))>>,
         split_next: AtomicUsize,
         split_cands: SyncCell<Vec<SplitCand>>,
-        part_job: SyncCell<(usize, usize, usize, usize, usize, u128, bool)>,
+        part_job: SyncCell<(usize, usize, usize, usize, usize, CatMask, bool)>,
         part_parts: Vec<SyncCell<(Vec<u32>, Vec<u32>)>>,
-        part_frontier: SyncCell<Vec<(usize, usize, usize, usize, usize, u128, bool)>>,
+        part_frontier: SyncCell<Vec<(usize, usize, usize, usize, usize, CatMask, bool)>>,
         part_next: AtomicUsize,
         part_ms: SyncCell<Vec<AtomicUsize>>,
-        last_jobs: SyncCell<Vec<(usize, usize, usize, usize, usize, u128, bool, f32, f32)>>,
+        last_jobs: SyncCell<Vec<(usize, usize, usize, usize, usize, CatMask, bool, f32, f32)>>,
     }
 
     let shared = Shared {
@@ -3805,7 +3856,7 @@ fn grow_single_pool(
         split_nodes: SyncCell(UnsafeCell::new(Vec::new())),
         split_next: AtomicUsize::new(0),
         split_cands: SyncCell(UnsafeCell::new(Vec::new())),
-        part_job: SyncCell(UnsafeCell::new((0, 0, 0, 0, 0, 0, false))),
+        part_job: SyncCell(UnsafeCell::new((0, 0, 0, 0, 0, CatMask::ZERO, false))),
         part_parts: (0..t).map(|_| SyncCell(UnsafeCell::new((Vec::new(), Vec::new())))).collect(),
         part_frontier: SyncCell(UnsafeCell::new(Vec::new())),
         part_next: AtomicUsize::new(0),
@@ -3965,8 +4016,8 @@ fn grow_single_pool(
             let cb = col[i as usize] as usize;
             let go_left = if cb == nan_bin {
                 default_left
-            } else if cat_mask != 0 {
-                ((cat_mask >> (cb as u32)) & 1) != 0
+            } else if !cat_mask.is_zero() {
+                cat_mask.contains(cb as u32)
             } else {
                 cb <= bin
             };
@@ -4003,8 +4054,8 @@ fn grow_single_pool(
                 let cb = col[i as usize] as usize;
                 let go_left = if cb == nan_bin {
                     default_left
-                } else if cat_mask != 0 {
-                    ((cat_mask >> (cb as u32)) & 1) != 0
+                } else if !cat_mask.is_zero() {
+                    cat_mask.contains(cb as u32)
                 } else {
                     cb <= bin
                 };
@@ -4040,8 +4091,8 @@ fn grow_single_pool(
                 let cb = col[idx] as usize;
                 let go_left = if cb == nan_bin {
                     default_left
-                } else if cat_mask != 0 {
-                    ((cat_mask >> (cb as u32)) & 1) != 0
+                } else if !cat_mask.is_zero() {
+                    cat_mask.contains(cb as u32)
                 } else {
                     cb <= bin
                 };
@@ -4255,14 +4306,14 @@ fn grow_single_pool(
                 nodes.push(Node::leaf(vr));
                 node_meta.push((wl_raw, bl));
                 node_meta.push((wr_raw, br));
-                let cat_idx = if cat_mask != 0 {
+                let cat_idx = if !cat_mask.is_zero() {
                     let ci = cat_masks.len();
                     cat_masks.push(cat_mask);
                     Some(ci)
                 } else {
                     None
             };
-                let threshold = if cat_mask != 0 { 0.0 } else { c.edges[f][bin] };
+                let threshold = if !cat_mask.is_zero() { 0.0 } else { c.edges[f][bin] };
                 nodes[node] = Node::split(f, threshold, cat_idx, li, ri, default_left);
                 if last {
                     hscratch.put(hist);
@@ -4279,8 +4330,8 @@ fn grow_single_pool(
                         let cb = col[i as usize] as usize;
                         let go_left = if cb == nan_bin {
                             default_left
-                        } else if cat_mask != 0 {
-                            ((cat_mask >> (cb as u32)) & 1) != 0
+                        } else if !cat_mask.is_zero() {
+                            cat_mask.contains(cb as u32)
                         } else {
                             cb <= bin
             };
@@ -4422,14 +4473,14 @@ fn grow(
             nodes.push(Node::leaf(vr));
             node_meta.push((wl_raw, bl));
             node_meta.push((wr_raw, br));
-            let cat_idx = if cat_mask != 0 {
+            let cat_idx = if !cat_mask.is_zero() {
                 let ci = cat_masks.len();
                 cat_masks.push(cat_mask);
                 Some(ci)
             } else {
                 None
             };
-            let threshold = if cat_mask != 0 { 0.0 } else { c.edges[f][bin] };
+            let threshold = if !cat_mask.is_zero() { 0.0 } else { c.edges[f][bin] };
             nodes[node] = Node::split(f, threshold, cat_idx, li, ri, default_left);
             if last {
                 add(pred, &rows[a..m], vl);
@@ -4471,7 +4522,7 @@ struct LeafCand {
     hist: Hist,
     f: usize,
     bin: usize,
-    cat_mask: u128,
+    cat_mask: CatMask,
     default_left: bool,
     gt: f64,
     ht: f64,
@@ -4540,14 +4591,14 @@ fn grow_leafwise(
         let (bl, br) = split_bounds(mono, wl_raw, wr_raw, bnd);
         node_meta.push((wl_raw, bl));
         node_meta.push((wr_raw, br));
-        let cat_idx = if cand.cat_mask != 0 {
+        let cat_idx = if !cand.cat_mask.is_zero() {
             let ci = cat_masks.len();
             cat_masks.push(cand.cat_mask);
             Some(ci)
         } else {
             None
         };
-        let threshold = if cand.cat_mask != 0 { 0.0 } else { c.edges[cand.f][cand.bin] };
+        let threshold = if !cand.cat_mask.is_zero() { 0.0 } else { c.edges[cand.f][cand.bin] };
         nodes[cand.node] = Node::split(cand.f, threshold, cat_idx, li, ri, cand.default_left);
         leaves_count += 1;
 
@@ -4615,10 +4666,10 @@ fn grow_symmetric(
         let nan_bin = c.orig_n_bins[f] - 1;
         let mut split = Vec::with_capacity(frontier.len());
         for (a, b, hist) in frontier {
-            let m = a + partition_node(pool, &mut rows[a..b], spare, col, nan_bin, bin, 0, default_left);
+            let m = a + partition_node(pool, &mut rows[a..b], spare, col, nan_bin, bin, CatMask::ZERO, default_left);
             split.push((a, m, b, hist, m - a <= b - m));
         }
-        levels.push(SymSplit { feature: f, threshold: c.edges[f][bin], cat_mask: 0, default_left });
+        levels.push(SymSplit { feature: f, threshold: c.edges[f][bin], cat_mask: CatMask::ZERO, default_left });
         let small: Vec<&[u32]> =
             split.iter().map(|&(a, m, b, _, left)| if left { &rows[a..m] } else { &rows[m..b] }).collect();
         let small = histograms(pool, hscratch, c, gh, &small);
@@ -4981,7 +5032,7 @@ struct VecLeafCand {
     hists: Vec<Hist>,
     f: usize,
     bin: usize,
-    cat_mask: u128,
+    cat_mask: CatMask,
     default_left: bool,
 }
 
@@ -5017,7 +5068,7 @@ fn grow_vector_leaf_lw(
     spare.resize(len, 0);
     let mut nodes = vec![Node::leaf(0.0)];
     let mut leaves: Vec<f32> = Vec::new();
-    let mut cat_masks: Vec<u128> = Vec::new();
+    let mut cat_masks: Vec<CatMask> = Vec::new();
     let mut root_by_cls = histograms_vec(pool, hscratch, c, gh_k, &[&rows[..]]);
     let root_hists: Vec<Hist> = (0..k).map(|cls| std::mem::take(&mut root_by_cls[cls][0])).collect();
     let mut heap = std::collections::BinaryHeap::new();
@@ -5040,14 +5091,14 @@ fn grow_vector_leaf_lw(
         let (li, ri) = (nodes.len(), nodes.len() + 1);
         nodes.push(Node::leaf(0.0));
         nodes.push(Node::leaf(0.0));
-        let cat_idx = if cand.cat_mask != 0 {
+        let cat_idx = if !cand.cat_mask.is_zero() {
             let ci = cat_masks.len();
             cat_masks.push(cand.cat_mask);
             Some(ci)
         } else {
             None
         };
-        let threshold = if cand.cat_mask != 0 { 0.0 } else { c.edges[cand.f][cand.bin] };
+        let threshold = if !cand.cat_mask.is_zero() { 0.0 } else { c.edges[cand.f][cand.bin] };
         nodes[cand.node] = Node::split(cand.f, threshold, cat_idx, li, ri, cand.default_left);
         leaves_count += 1;
 
@@ -5129,7 +5180,7 @@ fn grow_vector_leaf(
     spare.resize(len, 0);
     let mut nodes = vec![Node::leaf(0.0)];
     let mut leaves: Vec<f32> = Vec::new();
-    let mut cat_masks: Vec<u128> = Vec::new();
+    let mut cat_masks: Vec<CatMask> = Vec::new();
     let mut root_by_cls = histograms_vec(pool, hscratch, c, gh_k, &[&rows[..]]);
     let root_hists: Vec<Hist> = (0..k).map(|cls| std::mem::take(&mut root_by_cls[cls][0])).collect();
     let mut frontier: Vec<(usize, usize, usize, Vec<Hist>)> = vec![(0, 0, len, root_hists)];
@@ -5153,14 +5204,14 @@ fn grow_vector_leaf(
             let (li, ri) = (nodes.len(), nodes.len() + 1);
             nodes.push(Node::leaf(0.0));
             nodes.push(Node::leaf(0.0));
-            let cat_idx = if cat_mask != 0 {
+            let cat_idx = if !cat_mask.is_zero() {
                 let ci = cat_masks.len();
                 cat_masks.push(cat_mask);
                 Some(ci)
             } else {
                 None
             };
-            let threshold = if cat_mask != 0 { 0.0 } else { c.edges[f][bin] };
+            let threshold = if !cat_mask.is_zero() { 0.0 } else { c.edges[f][bin] };
             nodes[node] = Node::split(f, threshold, cat_idx, li, ri, default_left);
             if last {
                 for &(cnode, ca, cb) in &[(li, a, m), (ri, m, b)] {
@@ -5328,7 +5379,7 @@ fn best_split_vec_impl(ctx: &TreeCtx<'_>, hists: &[Hist], node_id: usize, allow_
                     }
                     let gain = scores[ob] as f64 - parent_sum - gamma;
                     if gain > 1e-9 && best.is_none_or(|(_, _, _, _, b)| gain > b) {
-                        best = Some((f, ob, 0, true, gain));
+                        best = Some((f, ob, CatMask::ZERO, true, gain));
                     }
                 }
                 continue;
@@ -5374,7 +5425,7 @@ fn best_split_vec_impl(ctx: &TreeCtx<'_>, hists: &[Hist], node_id: usize, allow_
                     }
                     let gain = scores[bin] as f64 - parent_sum - gamma;
                     if gain > 1e-9 && best.is_none_or(|(_, _, _, _, b)| gain > b) {
-                        best = Some((f, bin, 0, def_left, gain));
+                        best = Some((f, bin, CatMask::ZERO, def_left, gain));
                     }
                 }
             }
@@ -5425,7 +5476,7 @@ fn soft_thresh(g: f64, alpha: f64) -> f64 {
     }
 }
 
-type SplitCand = Option<(usize, usize, u128, bool, f64)>;
+type SplitCand = Option<(usize, usize, CatMask, bool, f64)>;
 
 /// Поиск лучшего сплита для всех узлов уровня за один барьер `ThreadPool`.
 fn best_splits_frontier(ctx: &TreeCtx<'_>, frontier: &[(usize, usize, usize, Hist)]) -> Vec<(f64, f64, SplitCand)> {
@@ -5483,7 +5534,7 @@ fn best_split(
     gt: f64,
     ht: f64,
     node_id: usize,
-) -> Option<(usize, usize, u128, bool, f64)> {
+) -> Option<(usize, usize, CatMask, bool, f64)> {
     let (c, p) = (ctx.c, ctx.p);
     let (lambda, alpha) = (p.lambda as f64, p.alpha as f64);
     let gt_s = soft_thresh(gt, alpha);
@@ -5493,7 +5544,7 @@ fn best_split(
         let tn = threads().min(c.orig_d / 8).max(1);
         if tn > 1 {
             let chunk = c.orig_d.div_ceil(tn);
-            type SplitSlot = std::sync::Mutex<Option<(usize, usize, u128, bool, f64)>>;
+            type SplitSlot = std::sync::Mutex<Option<(usize, usize, CatMask, bool, f64)>>;
             let slots: Vec<SplitSlot> = (0..tn).map(|_| std::sync::Mutex::new(None)).collect();
             ctx.pool.run(tn, &|wid| {
                 let f0 = wid * chunk;
@@ -5502,7 +5553,7 @@ fn best_split(
                     *slots[wid].lock().unwrap() = best_split_range(ctx, hist, gt, ht, parent, nseed, f0..f1);
                 }
             });
-            let mut best: Option<(usize, usize, u128, bool, f64)> = None;
+            let mut best: Option<(usize, usize, CatMask, bool, f64)> = None;
             for s in slots {
                 if let Some(cand) = s.into_inner().unwrap() {
                     if best.is_none_or(|b| cand.4 > b.4 || (cand.4 == b.4 && cand.0 < b.0)) {
@@ -5583,12 +5634,12 @@ fn best_split_range(
     parent: f64,
     node_seed: u64,
     range: std::ops::Range<usize>,
-) -> Option<(usize, usize, u128, bool, f64)> {
+) -> Option<(usize, usize, CatMask, bool, f64)> {
     let (c, p, features) = (ctx.c, ctx.p, ctx.features);
     let bins = c.bins;
     let (lambda, alpha, gamma) = (p.lambda as f64, p.alpha as f64, p.min_split_gain as f64);
     let min_h = p.min_child_hessian as f64;
-    let mut best: Option<(usize, usize, u128, bool, f64)> = None;
+    let mut best: Option<(usize, usize, CatMask, bool, f64)> = None;
     let mut cat_order: Vec<(usize, f64, f64, f64)> = Vec::new();
     for f in range {
         let nb = c.orig_n_bins[f];
@@ -5626,7 +5677,7 @@ fn best_split_range(
                 let (gls, grs) = (soft_thresh(gl, alpha), soft_thresh(gr, alpha));
                 let gain = gls * gls / (hl + lambda) + grs * grs / (hr + lambda) - parent - gamma;
                 if gain > 1e-9 && best.is_none_or(|(_, _, _, _, b)| gain > b) {
-                    best = Some((f, ob, 0, true, gain));
+                    best = Some((f, ob, CatMask::ZERO, true, gain));
                 }
             }
             continue;
@@ -5648,11 +5699,11 @@ fn best_split_range(
                 continue;
             }
             cat_order.sort_by(|a, b| a.3.total_cmp(&b.3));
-            let (mut gl_base, mut hl_base, mut mask) = (0f64, 0f64, 0u128);
+            let (mut gl_base, mut hl_base, mut mask) = (0f64, 0f64, CatMask::ZERO);
             for &(cb, bg, bh, _) in cat_order.iter().take(cat_order.len() - 1) {
                 gl_base += bg;
                 hl_base += bh;
-                mask |= 1u128 << (cb as u32);
+                mask.set(cb as u32);
                 for &def_left in dirs {
                     let (gl, hl) = if def_left { (gl_base + nan_g, hl_base + nan_h) } else { (gl_base, hl_base) };
                     let (gr, hr) = (gt - gl, ht - hl);
@@ -5687,7 +5738,7 @@ fn best_split_range(
             };
                     let gain = score as f64 - parent - gamma;
                     if gain > 1e-9 && best.is_none_or(|(_, _, _, _, b)| gain > b) {
-                        best = Some((f, bin, 0, def_left, gain));
+                        best = Some((f, bin, CatMask::ZERO, def_left, gain));
                     }
                 }
                 continue;
@@ -5705,7 +5756,7 @@ fn best_split_range(
                     let (gls, grs) = (soft_thresh(gl, alpha), soft_thresh(gr, alpha));
                     let gain = gls * gls / (hl + lambda) + grs * grs / (hr + lambda) - parent - gamma;
                     if gain > 1e-9 && best.is_none_or(|(_, _, _, _, b)| gain > b) {
-                        best = Some((f, bin, 0, def_left, gain));
+                        best = Some((f, bin, CatMask::ZERO, def_left, gain));
                     }
                 }
             }
@@ -5798,7 +5849,7 @@ mod tests {
             Node::leaf(-1.5),
             Node::leaf(2.5),
         ];
-        let cat_masks = vec![0b1010u128];
+        let cat_masks = vec![CatMask([0b1010, 0])];
         let tree = Tree::Standard { nodes: nodes.clone(), cat_masks: cat_masks.clone() };
         let rows: [[f32; 2]; 8] = [
             [0.1, 1.0],

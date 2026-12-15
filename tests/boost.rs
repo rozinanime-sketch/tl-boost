@@ -659,3 +659,35 @@ fn vector_leaf_multiclass_learns_and_roundtrips() {
     let acc_lw = (0..n).filter(|&i| mlw.predict_class(ds.row(i)) == ds.y[i] as usize).count() as f32 / n as f32;
     assert!(acc_lw > 0.90, "vector_leaf leafwise acc={acc_lw}");
 }
+
+#[test]
+fn high_cardinality_categorical_above_128_learns_and_roundtrips() {
+    let n = 1000;
+    let mut x = Vec::with_capacity(n * 2);
+    let mut y = Vec::with_capacity(n);
+    for i in 0..n {
+        let cat = (i % 200) as f32; // 200 категорий (> 128)
+        let num = (i as f32) * 0.001;
+        x.extend_from_slice(&[cat, num]);
+        y.push(if cat >= 150.0 { 1.0 } else { 0.0 });
+    }
+    let ds = Dataset { x: x.clone(), d: 2, y, groups: Vec::new() };
+    let opts = TrainOptions { categorical: &[true, false], ..Default::default() };
+    let m = train_with_options(
+        &ds,
+        Objective::Logistic,
+        &Params { trees: 20, depth: 3, ..Params::default() },
+        &["cat200", "num"],
+        opts,
+    );
+    let acc = (0..n).filter(|&i| (m.probability(ds.row(i)) >= 0.5) == (ds.y[i] >= 0.5)).count() as f32 / n as f32;
+    assert!(acc > 0.95, "high-card cat acc={acc}");
+
+    let batch = m.predict_batch(&x, 2);
+    assert!((batch[160] - m.predict(ds.row(160))).abs() < 1e-5);
+
+    let back = Model::load(&m.save()).unwrap();
+    for i in [10, 140, 160, 195] {
+        assert!((back.predict(ds.row(i)) - m.predict(ds.row(i))).abs() < 1e-5);
+    }
+}
