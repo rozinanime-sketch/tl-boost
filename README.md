@@ -53,7 +53,7 @@ Measured on the same machine with `RUSTFLAGS="-C target-cpu=native"` (`--release
 
 | Crate | External deps | Accuracy | Logloss | Train time | Predict (2,017 rows) |
 |---|---|---|---|---|---|
-| **`tl-boost`** (`0.1.0`) | **0 (`std` only)** | **96.73%** | 0.0897 | **0.317 s** | **0.89 ms** |
+| **`tl-boost`** (`0.1.0`) | **0 (`std` only)** | **96.73%** | 0.0897 | **0.289 s** | **0.88 ms** |
 | `forust-ml` (`0.8.1`) | 6 (`rayon`, `serde`, …) | 96.43% | **0.0884** | 0.512 s | 7.83 ms |
 | `hessboost` (`0.4.9`) | 11 (`rayon`, `zstd`, …) | 96.33% | 0.0901 | 0.547 s | **0.95 ms** |
 | `nanogbm` (`0.7.0`) | 7 (`rayon`, `gxhash`, …) | 96.53% | 0.0924 | 1.098 s | 11.53 ms |
@@ -70,20 +70,20 @@ Measured under matched settings (`8 threads`, `max_bin = 64`, `lr = 0.1`, `lambd
 
 | Engine | 5-fold RMSE | Train time (5 folds) | Predict time (5 folds) |
 |---|---|---|---|
-| **`tl-boost`** | **0.4601 ± 0.0110** | 0.56 s | **8.6 ms** |
-| `LightGBM` | 0.4615 ± 0.0116 | **0.51 s** | 48.7 ms |
-| `XGBoost` | 0.4619 ± 0.0112 | 1.88 s | 15.1 ms |
+| **`tl-boost`** | **0.4601 ± 0.0110** | 0.55 s | **8.5 ms** |
+| `LightGBM` | 0.4615 ± 0.0116 | **0.50 s** | 50.5 ms |
+| `XGBoost` | 0.4619 ± 0.0112 | 1.79 s | 13.4 ms |
 
 **Covertype (100,000 train / 25,000 test, 54 features, 7 classes, `Multiclass`, 100 trees):**
 
 | Engine & growth settings | Accuracy | Logloss | Train time | Predict time |
 |---|---|---|---|---|
-| `LightGBM` (`num_leaves = 31`, `max_depth = -1`) | **85.24%** | **0.3703** | 0.97 s | 107.2 ms |
-| **`tl-boost` (`max_leaves = 31`, `depth = 0`)** | 83.98% | 0.4006 | 2.90 s | 48.0 ms |
-| `LightGBM` (`num_leaves = 31`, `max_depth = 5`) | 81.19% | 0.4507 | **0.75 s** | 106.9 ms |
-| **`tl-boost` (`vector_leaf = true`, `depth = 5`)** | 79.21% | 0.4952 | 1.04 s | **8.4 ms** |
-| **`tl-boost` (`depth = 5`)** | 79.39% | 0.4853 | 1.41 s | 30.6 ms |
-| `XGBoost` (`max_depth = 5`) | 78.68% | 0.4970 | 1.75 s | 32.4 ms |
+| `LightGBM` (`num_leaves = 31`, `max_depth = -1`) | **85.24%** | **0.3703** | 0.97 s | 106.4 ms |
+| **`tl-boost` (`max_leaves = 31`, `depth = 0`)** | 83.98% | 0.4006 | 2.87 s | 47.5 ms |
+| `LightGBM` (`num_leaves = 31`, `max_depth = 5`) | 81.19% | 0.4507 | **0.80 s** | 110.0 ms |
+| **`tl-boost` (`vector_leaf = true`, `depth = 5`)** | 79.21% | 0.4952 | 1.02 s | **8.6 ms** |
+| **`tl-boost` (`depth = 5`)** | 79.39% | 0.4853 | 1.30 s | 31.1 ms |
+| `XGBoost` (`max_depth = 5`) | 78.68% | 0.4970 | 2.35 s | 31.5 ms |
 
 ## Quick Start
 
