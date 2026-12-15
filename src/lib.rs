@@ -3801,7 +3801,7 @@ fn grow_single_pool(
             let total: usize = jobs_ab.iter().map(|&(a, b)| b - a).sum();
             let max_job = jobs_ab.iter().map(|&(a, b)| b - a).max().unwrap_or(0);
             let mut out: Vec<Hist>;
-            let mode = if c.d >= 24 && (1024..=131072).contains(&total) && bins.n_bins.iter().all(|&b| b <= 256) && t.min(jobs_ab.len() * c.d) > 1 {
+            let mode = if jobs_ab.len() * c.d >= 16 && (1024..=131072).contains(&total) && bins.n_bins.iter().all(|&b| b <= 256) && t.min(jobs_ab.len() * c.d) > 1 {
                 out = (0..jobs_ab.len()).map(|_| hscratch.take(false)).collect();
                 1
             } else if jobs_ab.len() >= 4 && total >= 2048 && max_job < 8192 && t.min(jobs_ab.len()) > 1 {
