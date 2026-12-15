@@ -53,7 +53,7 @@ Measured on the same machine with `RUSTFLAGS="-C target-cpu=native"` (`--release
 
 | Crate | External deps | Accuracy | Logloss | Train time | Predict (2,017 rows) |
 |---|---|---|---|---|---|
-| **`tl-boost`** (`0.1.0`) | **0 (`std` only)** | **96.73%** | 0.0897 | **0.427 s** | 1.60 ms |
+| **`tl-boost`** (`0.1.0`) | **0 (`std` only)** | **96.73%** | 0.0897 | **0.348 s** | 1.13 ms |
 | `forust-ml` (`0.8.1`) | 6 (`rayon`, `serde`, …) | 96.43% | **0.0884** | 0.512 s | 7.83 ms |
 | `hessboost` (`0.4.9`) | 11 (`rayon`, `zstd`, …) | 96.33% | 0.0901 | 0.547 s | **0.95 ms** |
 | `nanogbm` (`0.7.0`) | 7 (`rayon`, `gxhash`, …) | 96.53% | 0.0924 | 1.098 s | 11.53 ms |
