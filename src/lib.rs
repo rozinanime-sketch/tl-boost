@@ -2332,7 +2332,12 @@ fn train_inner(
     let mut probs_buf = if objective == Objective::Multiclass { vec![0.0f32; n * n_classes] } else { Vec::new() };
     let mut class_pred = if objective == Objective::Multiclass { vec![0.0f32; n] } else { Vec::new() };
 
-    let mut gh_k = if objective == Objective::Multiclass && params.vector_leaf {
+    #[cfg(target_arch = "x86_64")]
+    let use_gh_row = objective == Objective::Multiclass && params.vector_leaf && n_classes <= 8 && is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_gh_row = false;
+    let mut gh_row = if use_gh_row { vec![0.0f32; n * 16] } else { Vec::new() };
+    let mut gh_k = if objective == Objective::Multiclass && params.vector_leaf && !use_gh_row {
         vec![vec![(0.0f32, 0.0f32); n]; n_classes]
     } else {
         Vec::new()
@@ -2390,7 +2395,37 @@ fn train_inner(
             }
             let k_factor = (n_classes - 1) as f32 / n_classes as f32;
             if use_vec_leaf {
-                if n >= 16384 {
+                if use_gh_row {
+                    let fill_row = |r0: usize, len: usize, dst: &mut [f32]| {
+                        for k_i in 0..len {
+                            let i = r0 + k_i;
+                            let w = if has_weights { options.weights[i] } else { 1.0 };
+                            let yi = data.y[i] as usize;
+                            let p_row = &probs_buf[i * n_classes..(i + 1) * n_classes];
+                            let d_row = &mut dst[k_i * 16..(k_i + 1) * 16];
+                            for c in 0..n_classes {
+                                let pr = p_row[c];
+                                let target = if yi == c { 1.0 } else { 0.0 };
+                                d_row[c] = (pr - target) * w;
+                                d_row[8 + c] = (2.0 * pr * (1.0 - pr) * k_factor).max(1e-6) * w;
+                            }
+                        }
+                    };
+                    if n >= 16384 {
+                        let t = threads();
+                        let chunk = n.div_ceil(t);
+                        let slices: Vec<std::sync::Mutex<&mut [f32]>> =
+                            gh_row.chunks_mut(chunk * 16).map(std::sync::Mutex::new).collect();
+                        pool.run(slices.len(), &|wid| {
+                            let r0 = wid * chunk;
+                            let mut dst = slices[wid].lock().unwrap();
+                            let len = dst.len() / 16;
+                            fill_row(r0, len, &mut dst);
+                        });
+                    } else {
+                        fill_row(0, n, &mut gh_row);
+                    }
+                } else if n >= 16384 {
                     let t = threads();
                     let chunk = n.div_ceil(t);
                     #[derive(Clone, Copy)]
@@ -2448,7 +2483,12 @@ fn train_inner(
                     monotone: options.monotone_constraints,
                     tree_seed: params.seed ^ ((trees.len() as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
                 };
-                let tree = grow_vector_leaf(&ctx, &gh_k, &mut rows, &mut spare, &mut gain_by_feature, &mut pred);
+                let vec_gh = if use_gh_row {
+                    VecGh::Row8(&gh_row, n_classes, n)
+                } else {
+                    VecGh::PerClass(&gh_k)
+                };
+                let tree = grow_vector_leaf(&ctx, vec_gh, &mut rows, &mut spare, &mut gain_by_feature, &mut pred);
                 if params.subsample < 1.0 {
                     for i in (0..n).filter(|&i| !in_sample[i]) {
                         tree.predict_vec(data.row(i), &mut pred[i * n_classes..(i + 1) * n_classes]);
@@ -2996,7 +3036,7 @@ fn histogram_col_into(col: &[u8], gh: &[(f32, f32)], rows: &[u32], out: &mut [(f
 fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, gh: &[(f32, f32)], jobs: &[&[u32]]) -> Vec<Hist> {
     let total: usize = jobs.iter().map(|j| j.len()).sum();
     let max_job = jobs.iter().map(|j| j.len()).max().unwrap_or(0);
-    if jobs.len() * c.d >= 16 && (1024..=131072).contains(&total) && c.bins.n_bins.iter().all(|&b| b <= 256) {
+    if jobs.len() * c.d >= 8 && (1024..=131072).contains(&total) && c.bins.n_bins.iter().all(|&b| b <= 256) {
         let n = gh.len();
         let tn = threads().min(jobs.len() * c.d);
         if tn > 1 {
@@ -3801,7 +3841,7 @@ fn grow_single_pool(
             let total: usize = jobs_ab.iter().map(|&(a, b)| b - a).sum();
             let max_job = jobs_ab.iter().map(|&(a, b)| b - a).max().unwrap_or(0);
             let mut out: Vec<Hist>;
-            let mode = if jobs_ab.len() * c.d >= 16 && (1024..=131072).contains(&total) && bins.n_bins.iter().all(|&b| b <= 256) && t.min(jobs_ab.len() * c.d) > 1 {
+            let mode = if jobs_ab.len() * c.d >= 8 && (1024..=131072).contains(&total) && bins.n_bins.iter().all(|&b| b <= 256) && t.min(jobs_ab.len() * c.d) > 1 {
                 out = (0..jobs_ab.len()).map(|_| hscratch.take(false)).collect();
                 1
             } else if jobs_ab.len() >= 4 && total >= 2048 && max_job < 8192 && t.min(jobs_ab.len()) > 1 {
@@ -4378,17 +4418,75 @@ fn best_symmetric_split(
     best
 }
 
+#[derive(Clone, Copy)]
+enum VecGh<'a> {
+    Row8(&'a [f32], usize, usize),
+    PerClass(&'a [Vec<(f32, f32)>]),
+}
+
+impl VecGh<'_> {
+    #[inline]
+    fn k(&self) -> usize {
+        match *self {
+            VecGh::Row8(_, k, _) => k,
+            VecGh::PerClass(s) => s.len(),
+        }
+    }
+    #[inline]
+    fn n(&self) -> usize {
+        match *self {
+            VecGh::Row8(_, _, n) => n,
+            VecGh::PerClass(s) => s[0].len(),
+        }
+    }
+    #[inline]
+    fn get(&self, cls: usize, i: usize) -> (f32, f32) {
+        match *self {
+            VecGh::Row8(buf, _, _) => (buf[i * 16 + cls], buf[i * 16 + 8 + cls]),
+            VecGh::PerClass(s) => s[cls][i],
+        }
+    }
+}
+
+/// AVX2-накопление гистограммы для одного признака (`nb <= 64`) и до 8 классов сразу.
+/// # Safety
+/// Вызывающий гарантирует поддержку `avx2`, `k <= 8`, `col.len() == n`, все `r < n` и `gh_row.len() >= n * 16`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn hist_vec64_avx2(col: &[u8], rows: &[u32], gh_row: &[f32], buf: &mut [[f32; 16]; 64]) {
+    use std::arch::x86_64::*;
+    buf.fill([0.0f32; 16]);
+    let gh_ptr = gh_row.as_ptr();
+    let col_ptr = col.as_ptr();
+    let buf_ptr = buf.as_mut_ptr() as *mut f32;
+    for &r in rows {
+        let i = r as usize;
+        // SAFETY: `i < col.len()`, `i * 16 + 15 < gh_row.len()`, `b < 64`.
+        unsafe {
+            let b = (*col_ptr.add(i) as usize) & 63;
+            let src = gh_ptr.add(i * 16);
+            let dst = buf_ptr.add(b * 16);
+            let vg = _mm256_loadu_ps(src);
+            let vh = _mm256_loadu_ps(src.add(8));
+            let bg = _mm256_loadu_ps(dst);
+            let bh = _mm256_loadu_ps(dst.add(8));
+            _mm256_storeu_ps(dst, _mm256_add_ps(bg, vg));
+            _mm256_storeu_ps(dst.add(8), _mm256_add_ps(bh, vh));
+        }
+    }
+}
+
 fn histograms_vec(
     pool: &ThreadPool,
     scratch: &HistScratch,
     c: &Columns,
-    gh_k: &[Vec<(f32, f32)>],
+    gh_k: VecGh<'_>,
     jobs: &[&[u32]],
 ) -> Vec<Vec<Hist>> {
-    let k = gh_k.len();
+    let k = gh_k.k();
     let total: usize = jobs.iter().map(|j| j.len()).sum();
     let t = threads();
-    let n = gh_k[0].len();
+    let n = gh_k.n();
     let mut out: Vec<Vec<Hist>> = (0..k)
         .map(|_| (0..jobs.len()).map(|_| scratch.take(true)).collect())
         .collect();
@@ -4396,9 +4494,18 @@ fn histograms_vec(
         return out;
     }
     if total < 1024 || t <= 1 {
-        for (cls, gh) in gh_k.iter().enumerate() {
+        for (cls, out_cls) in out.iter_mut().enumerate().take(k) {
             for (job_idx, &rows) in jobs.iter().enumerate() {
-                histogram_into(c.x_bin, c.d, c.bins, gh, rows, &mut out[cls][job_idx]);
+                for &r in rows {
+                    let i = r as usize;
+                    let (gi, hi) = gh_k.get(cls, i);
+                    let row_bins = &c.x_bin[i * c.d..(i + 1) * c.d];
+                    for (&off, &b) in c.bins.offset.iter().zip(row_bins.iter()) {
+                        let cell = &mut out_cls[job_idx][off + b as usize];
+                        cell.0 += gi;
+                        cell.1 += hi;
+                    }
+                }
             }
         }
         return out;
@@ -4420,6 +4527,7 @@ fn histograms_vec(
         let next = std::sync::atomic::AtomicUsize::new(0);
         pool.run(tn, &|_wid| {
             let mut buf64 = vec![[(0.0f32, 0.0f32); 64]; k];
+            let mut buf64_avx = [[0.0f32; 16]; 64];
             let mut buf256: Vec<[(f32, f32); 256]> = Vec::new();
             loop {
                 let task_id = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4433,16 +4541,32 @@ fn histograms_vec(
                 let col = &c.hist_x_col[f * n..(f + 1) * n];
                 let rows = jobs[job_idx];
                 if nb <= 64 {
+                    if let VecGh::Row8(row_buf, _, _) = gh_k {
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            // SAFETY: `VecGh::Row8` создаётся только при проверенном `avx2` и `k <= 8`, `row_buf.len() == n * 16`.
+                            unsafe { hist_vec64_avx2(col, rows, row_buf, &mut buf64_avx) };
+                            for cls in 0..k {
+                                // SAFETY: `(job_idx, f)` уникален и пишет в непересекающийся `[off..off + nb]`.
+                                let dst = unsafe { std::slice::from_raw_parts_mut(ptrs[cls][job_idx].0.add(off), nb) };
+                                for b in 0..nb {
+                                    dst[b] = (buf64_avx[b][cls], buf64_avx[b][8 + cls]);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    let _ = &mut buf64_avx;
                     for h in &mut buf64 {
                         h.fill((0.0, 0.0));
                     }
                     for &r in rows {
                         let i = r as usize;
                         let b = (col[i] as usize) & 63;
-                        for cls in 0..k {
-                            let (g, h) = gh_k[cls][i];
-                            buf64[cls][b].0 += g;
-                            buf64[cls][b].1 += h;
+                        for (cls, b64) in buf64.iter_mut().enumerate().take(k) {
+                            let (g, h) = gh_k.get(cls, i);
+                            b64[b].0 += g;
+                            b64[b].1 += h;
                         }
                     }
                     for cls in 0..k {
@@ -4460,10 +4584,10 @@ fn histograms_vec(
                     for &r in rows {
                         let i = r as usize;
                         let b = col[i] as usize;
-                        for cls in 0..k {
-                            let (g, h) = gh_k[cls][i];
-                            buf256[cls][b].0 += g;
-                            buf256[cls][b].1 += h;
+                        for (cls, b256) in buf256.iter_mut().enumerate().take(k) {
+                            let (g, h) = gh_k.get(cls, i);
+                            b256[b].0 += g;
+                            b256[b].1 += h;
                         }
                     }
                     for cls in 0..k {
@@ -4499,7 +4623,7 @@ fn histograms_vec(
                 let i = r as usize;
                 let row_bins = &c.x_bin[i * c.d..(i + 1) * c.d];
                 for cls in 0..k {
-                    let (gi, hi) = gh_k[cls][i];
+                    let (gi, hi) = gh_k.get(cls, i);
                     let hist = &mut local[cls * jobs.len() + job];
                     for (&off, &b) in offsets.iter().zip(row_bins.iter()) {
                         let cell = &mut hist[off + b as usize];
@@ -4580,15 +4704,15 @@ impl Ord for VecLeafCand {
 #[allow(clippy::type_complexity)]
 fn grow_vector_leaf_lw(
     ctx: &TreeCtx<'_>,
-    gh_k: &[Vec<(f32, f32)>],
+    gh_k: VecGh<'_>,
     rows: &mut [u32],
     spare: &mut Vec<u32>,
     gain_by_feature: &mut [f64],
     pred: &mut [f32],
 ) -> Tree {
     let (pool, hscratch, c, p) = (ctx.pool, ctx.hscratch, ctx.c, ctx.p);
-    let k = gh_k.len();
-    let (bins, n, len) = (c.bins, gh_k[0].len(), rows.len());
+    let k = gh_k.k();
+    let (bins, n, len) = (c.bins, gh_k.n(), rows.len());
     spare.resize(len, 0);
     let mut nodes = vec![Node::leaf(0.0)];
     let mut leaves: Vec<f32> = Vec::new();
@@ -4633,7 +4757,7 @@ fn grow_vector_leaf_lw(
                 let sums = (0..k).map(|cls| {
                     let (mut gs, mut hs) = (0.0f64, 0.0f64);
                     for &i in &rows[ca..cb] {
-                        let (g, h) = gh_k[cls][i as usize];
+                        let (g, h) = gh_k.get(cls, i as usize);
                         gs += g as f64;
                         hs += h as f64;
                     }
@@ -4689,7 +4813,7 @@ fn grow_vector_leaf_lw(
 #[allow(clippy::type_complexity)]
 fn grow_vector_leaf(
     ctx: &TreeCtx<'_>,
-    gh_k: &[Vec<(f32, f32)>],
+    gh_k: VecGh<'_>,
     rows: &mut [u32],
     spare: &mut Vec<u32>,
     gain_by_feature: &mut [f64],
@@ -4699,8 +4823,8 @@ fn grow_vector_leaf(
         return grow_vector_leaf_lw(ctx, gh_k, rows, spare, gain_by_feature, pred);
     }
     let (pool, hscratch, c, p) = (ctx.pool, ctx.hscratch, ctx.c, ctx.p);
-    let k = gh_k.len();
-    let (bins, n, len) = (c.bins, gh_k[0].len(), rows.len());
+    let k = gh_k.k();
+    let (bins, n, len) = (c.bins, gh_k.n(), rows.len());
     spare.resize(len, 0);
     let mut nodes = vec![Node::leaf(0.0)];
     let mut leaves: Vec<f32> = Vec::new();
@@ -4742,7 +4866,7 @@ fn grow_vector_leaf(
                     let sums = (0..k).map(|cls| {
                         let (mut gs, mut hs) = (0.0f64, 0.0f64);
                         for &i in &rows[ca..cb] {
-                            let (g, h) = gh_k[cls][i as usize];
+                            let (g, h) = gh_k.get(cls, i as usize);
                             gs += g as f64;
                             hs += h as f64;
                         }
