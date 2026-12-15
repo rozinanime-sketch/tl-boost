@@ -554,8 +554,38 @@ fn predict_8_scalar(nodes: &[Node], cat_masks: &[u128], xc: &[f32], d: usize) ->
 #[target_feature(enable = "avx2")]
 unsafe fn predict_8_avx2_num(nodes: &[Node], xc: &[f32], d: usize) -> [f32; 8] {
     use std::arch::x86_64::*;
-    let mut idx = [0usize; 8];
     let base = xc.as_ptr();
+    let n0 = *nodes.get_unchecked(0);
+    if n0.left == 0 {
+        return [n0.val(); 8];
+    }
+    let f0 = n0.feature_idx();
+    let thr0 = _mm256_set1_ps(n0.val());
+    let vs0 = _mm256_set_ps(
+        *base.add(7 * d + f0),
+        *base.add(6 * d + f0),
+        *base.add(5 * d + f0),
+        *base.add(4 * d + f0),
+        *base.add(3 * d + f0),
+        *base.add(2 * d + f0),
+        *base.add(d + f0),
+        *base.add(f0),
+    );
+    let mut go0 = _mm256_movemask_ps(_mm256_cmp_ps(vs0, thr0, _CMP_LE_OQ)) as u32;
+    if n0.default_left() {
+        go0 |= _mm256_movemask_ps(_mm256_cmp_ps(vs0, vs0, _CMP_UNORD_Q)) as u32;
+    }
+    let (l0, r0) = (n0.left as usize, n0.right as usize);
+    let mut idx = [
+        if (go0 & 1) != 0 { l0 } else { r0 },
+        if (go0 & 2) != 0 { l0 } else { r0 },
+        if (go0 & 4) != 0 { l0 } else { r0 },
+        if (go0 & 8) != 0 { l0 } else { r0 },
+        if (go0 & 16) != 0 { l0 } else { r0 },
+        if (go0 & 32) != 0 { l0 } else { r0 },
+        if (go0 & 64) != 0 { l0 } else { r0 },
+        if (go0 & 128) != 0 { l0 } else { r0 },
+    ];
     loop {
         let ns = [
             *nodes.get_unchecked(idx[0]),
@@ -595,9 +625,8 @@ unsafe fn predict_8_avx2_num(nodes: &[Node], xc: &[f32], d: usize) -> [f32; 8] {
             }
         }
         for (k, &n) in ns.iter().enumerate() {
-            if n.left != 0 {
-                idx[k] = if ((go_left >> k) & 1) != 0 { n.left } else { n.right } as usize;
-            }
+            let nxt = if ((go_left >> k) & 1) != 0 { n.left } else { n.right } as usize;
+            idx[k] = if n.left != 0 { nxt } else { idx[k] };
         }
     }
 }
@@ -2967,7 +2996,7 @@ fn histogram_col_into(col: &[u8], gh: &[(f32, f32)], rows: &[u32], out: &mut [(f
 fn histograms(pool: &ThreadPool, scratch: &HistScratch, c: &Columns, gh: &[(f32, f32)], jobs: &[&[u32]]) -> Vec<Hist> {
     let total: usize = jobs.iter().map(|j| j.len()).sum();
     let max_job = jobs.iter().map(|j| j.len()).max().unwrap_or(0);
-    if c.d >= 24 && (1024..=131072).contains(&total) && c.bins.n_bins.iter().all(|&b| b <= 256) {
+    if jobs.len() * c.d >= 16 && (1024..=131072).contains(&total) && c.bins.n_bins.iter().all(|&b| b <= 256) {
         let n = gh.len();
         let tn = threads().min(jobs.len() * c.d);
         if tn > 1 {
@@ -4682,9 +4711,9 @@ fn grow_vector_leaf(
 
     for level in 0..p.depth {
         let last = level + 1 == p.depth;
+        let cands = best_splits_vec_frontier(ctx, &frontier);
         let mut split = Vec::new();
-        for (node, a, b, hists) in frontier {
-            let cand = best_split_vec(ctx, &hists, node);
+        for ((node, a, b, hists), cand) in frontier.into_iter().zip(cands) {
             let Some((f, bin, cat_mask, default_left, gain)) = cand else {
                 emit_vec_leaf(node, &rows[a..b], hists.iter().map(|h| totals(bins, h)), k, p, &mut leaves, pred, &mut nodes);
                 for h in hists {
@@ -4767,6 +4796,36 @@ fn grow_vector_leaf(
 }
 
 fn best_split_vec(ctx: &TreeCtx<'_>, hists: &[Hist], node_id: usize) -> SplitCand {
+    best_split_vec_impl(ctx, hists, node_id, true)
+}
+
+fn best_splits_vec_frontier(ctx: &TreeCtx<'_>, frontier: &[(usize, usize, usize, Vec<Hist>)]) -> Vec<SplitCand> {
+    if frontier.len() == 1 {
+        return vec![best_split_vec_impl(ctx, &frontier[0].3, frontier[0].0, true)];
+    }
+    let tn = threads().min(frontier.len());
+    if tn > 1 {
+        let slots: Vec<std::sync::Mutex<SplitCand>> =
+            (0..frontier.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        ctx.pool.run(tn, &|_wid| {
+            loop {
+                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if k >= frontier.len() {
+                    break;
+                }
+                *slots[k].lock().unwrap() = best_split_vec_impl(ctx, &frontier[k].3, frontier[k].0, false);
+            }
+        });
+        return slots.into_iter().map(|s| s.into_inner().unwrap()).collect();
+    }
+    frontier
+        .iter()
+        .map(|(node, _, _, hists)| best_split_vec_impl(ctx, hists, *node, false))
+        .collect()
+}
+
+fn best_split_vec_impl(ctx: &TreeCtx<'_>, hists: &[Hist], node_id: usize, allow_par: bool) -> SplitCand {
     let (c, p) = (ctx.c, ctx.p);
     let k = hists.len();
     let (lambda, alpha, gamma) = (p.lambda as f64, p.alpha as f64, p.min_split_gain as f64);
@@ -4897,7 +4956,7 @@ fn best_split_vec(ctx: &TreeCtx<'_>, hists: &[Hist], node_id: usize) -> SplitCan
         }
         best
     };
-    if c.orig_d >= 16 {
+    if allow_par && c.orig_d >= 16 {
         let tn = threads().min(c.orig_d / 4).max(1);
         if tn > 1 {
             let chunk = c.orig_d.div_ceil(tn);

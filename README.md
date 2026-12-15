@@ -70,20 +70,20 @@ Measured under matched settings (`8 threads`, `max_bin = 64`, `lr = 0.1`, `lambd
 
 | Engine | 5-fold RMSE | Train time (5 folds) | Predict time (5 folds) |
 |---|---|---|---|
-| **`tl-boost`** | **0.4598 ± 0.0110** | 1.05 s | **15.3 ms** |
-| `LightGBM` | 0.4615 ± 0.0116 | **0.59 s** | 58.4 ms |
-| `XGBoost` | 0.4619 ± 0.0112 | 2.04 s | 22.6 ms |
+| **`tl-boost`** | **0.4598 ± 0.0110** | 0.82 s | **10.8 ms** |
+| `LightGBM` | 0.4615 ± 0.0116 | **0.55 s** | 51.4 ms |
+| `XGBoost` | 0.4619 ± 0.0112 | 0.77 s | 14.2 ms |
 
 **Covertype (100,000 train / 25,000 test, 54 features, 7 classes, `Multiclass`, 100 trees):**
 
 | Engine & growth settings | Accuracy | Logloss | Train time | Predict time |
 |---|---|---|---|---|
-| `LightGBM` (`num_leaves = 31`, `max_depth = -1`) | **85.24%** | **0.3703** | 1.33 s | 124.9 ms |
-| **`tl-boost` (`max_leaves = 31`, `depth = 0`)** | 83.67% | 0.4020 | 3.75 s | 61.7 ms |
-| `LightGBM` (`num_leaves = 31`, `max_depth = 5`) | 81.19% | 0.4507 | **0.97 s** | 127.3 ms |
-| **`tl-boost` (`vector_leaf = true`, `depth = 5`)** | 79.21% | 0.4952 | 1.64 s | **12.1 ms** |
-| **`tl-boost` (`depth = 5`)** | 79.46% | 0.4848 | 2.08 s | 41.1 ms |
-| `XGBoost` (`max_depth = 5`) | 78.68% | 0.4970 | 2.23 s | 35.9 ms |
+| `LightGBM` (`num_leaves = 31`, `max_depth = -1`) | **85.24%** | **0.3703** | 1.00 s | 109.7 ms |
+| **`tl-boost` (`max_leaves = 31`, `depth = 0`)** | 83.67% | 0.4020 | 3.02 s | 49.4 ms |
+| `LightGBM` (`num_leaves = 31`, `max_depth = 5`) | 81.19% | 0.4507 | **0.81 s** | 113.6 ms |
+| **`tl-boost` (`vector_leaf = true`, `depth = 5`)** | 79.21% | 0.4952 | 1.13 s | **9.5 ms** |
+| **`tl-boost` (`depth = 5`)** | 79.46% | 0.4848 | 1.70 s | 32.6 ms |
+| `XGBoost` (`max_depth = 5`) | 78.68% | 0.4970 | 2.60 s | 34.0 ms |
 
 ## Quick Start
 
